@@ -95,6 +95,7 @@ actually removed from the graph until explicitly approved.
 | `list_pending_deletions()` | See what's queued for deletion, grouped by parent-directory prefix, before acting. Always call this first. |
 | `approve_pending_deletions(bucket, expected_count, ...)` | **Permanently, irreversibly deletes** a scoped subset. Requires `bucket` and at least one of `path_prefix`/`node_ids` — there is deliberately no "approve everything." `expected_count` is mandatory: the call recomputes the match count itself and refuses (deleting nothing) if it doesn't equal what you passed. Always `list_pending_deletions` → count what you mean to approve → pass that count. |
 | `decline_pending_deletions(bucket, ...)` | The reversible half — restores documents out of the pending-delete queue. Safe to call broadly: omitting both `path_prefix` and `node_ids` declines *everything* pending in that bucket, which is fine because decline only restores, never deletes. |
+| `delete_document(bucket, document_id, expected_source_path)` | **Irreversibly deletes ONE** hand-uploaded document by id (e.g. a stale duplicate that never entered the pending-delete queue). Refuses, deleting nothing, if the real `source_path` differs from `expected_source_path` or the document is fs-sync managed (has a `sync_status`). Audited like approve/decline. |
 
 Every call to either tool is written to this connector's own audit log, including a rejected one.
 

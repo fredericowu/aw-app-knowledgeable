@@ -60,6 +60,7 @@ _DISPATCH = {
 _DISPATCH_WITH_DB = {
     "approve_pending_deletions": pending_deletions.approve_pending_deletions,
     "decline_pending_deletions": pending_deletions.decline_pending_deletions,
+    "delete_document": pending_deletions.delete_document,
 }
 
 #: Q&A change requests (design ref qa-agent-proposals-v1): need the caller

@@ -2417,4 +2417,28 @@ TOOLS_SCHEMA = [
             "required": ["bucket"],
         },
     },
+    {
+        "name": "delete_document",
+        "description": (
+            "Permanently delete ONE document by id — for a stale hand-uploaded document that "
+            "is not fs-sync managed and so can never appear in the pending-deletion queue. "
+            "Irreversible. `bucket`, `document_id` and `expected_source_path` are all required; "
+            "the call refuses (deleting nothing) if the document's real source_path differs from "
+            "`expected_source_path`, or if the document is fs-sync managed (has a sync_status — "
+            "use the pending-deletion tools for those). Find the id with list_documents. Every "
+            "call, including a rejected one, is written to the connector's audit log."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bucket": {"type": "string", "description": "Knowledge bucket the document is in."},
+                "document_id": {"type": "string", "description": "Exact document id, e.g. doc-0123456789ab."},
+                "expected_source_path": {
+                    "type": "string",
+                    "description": "The source_path you expect that id to have; a mismatch aborts the delete.",
+                },
+            },
+            "required": ["bucket", "document_id", "expected_source_path"],
+        },
+    },
 ]

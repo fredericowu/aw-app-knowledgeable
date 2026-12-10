@@ -462,3 +462,59 @@ async def decline_pending_deletions(args: dict, db, actor: str) -> tuple[str, bo
     )
     payload = {"matched_count": len(matched), "declined": succeeded, "failed": failed, "outcome": outcome}
     return _as_text(payload), bool(failed)
+
+
+async def delete_document(args: dict, db, actor: str) -> tuple[str, bool]:
+    """Delete ONE hand-uploaded document by id — the path the pending-deletion
+    tools cannot serve (a stale duplicate that was never sync-managed has no
+    `pending_delete` mark, so `approve_pending_deletions` never sees it).
+
+    Deliberately narrow, because it is irreversible and addresses by id:
+    `bucket`, `document_id` and `expected_source_path` are all REQUIRED, the
+    document's actual `source_path` must equal `expected_source_path`, and a
+    document that carries any `sync_status` (i.e. is managed by fs-sync) is
+    refused — those go through the two-phase mark/approve flow. Every
+    outcome, rejections included, lands in the same audit table."""
+    bucket = (args.get("bucket") or "").strip()
+    document_id = (args.get("document_id") or "").strip()
+    expected_path = (args.get("expected_source_path") or "").strip()
+    if not bucket or not document_id or not expected_path:
+        return "bucket, document_id and expected_source_path are all required", True
+
+    async def _audit(outcome: str, matched: int, ok: int, failed: int, detail: str | None = None) -> None:
+        await run_in_threadpool(
+            _record_audit, db, action="delete_document", actor=actor, bucket=bucket,
+            path_prefix=expected_path, node_ids=[document_id], expected_count=1,
+            matched_count=matched, succeeded_count=ok, failed_count=failed,
+            outcome=outcome, detail=detail,
+        )
+
+    data, err = await client.get_documents(bucket=bucket)
+    if err:
+        return f"delete_document failed to list documents: {err}", True
+    doc = next((d for d in (data or {}).get("documents") or [] if d.get("id") == document_id), None)
+    if doc is None:
+        await _audit("rejected_not_found", 0, 0, 0)
+        return f"no document {document_id!r} in bucket {bucket!r} — nothing was deleted", True
+    if (doc.get("source_path") or "") != expected_path:
+        await _audit("rejected_path_mismatch", 1, 0, 0, json.dumps({"actual": doc.get("source_path")}))
+        return (
+            f"source_path mismatch: document {document_id!r} is {doc.get('source_path')!r}, not "
+            f"{expected_path!r} — nothing was deleted"
+        ), True
+    if doc.get("sync_status"):
+        await _audit("rejected_sync_managed", 1, 0, 0, json.dumps({"sync_status": doc.get("sync_status")}))
+        return (
+            f"document {document_id!r} is fs-sync managed (sync_status={doc.get('sync_status')!r}) — "
+            "use the pending-deletion flow, not delete_document"
+        ), True
+
+    ok, call_err = await client.delete_document(document_id, bucket=bucket)
+    await run_in_threadpool(_reconcile_journal_for_succeeded, db, [doc], [document_id] if ok else [])
+    await _audit(
+        "ok" if ok else "failed", 1, 1 if ok else 0, 0 if ok else 1,
+        None if ok else json.dumps({"error": call_err}),
+    )
+    if not ok:
+        return f"delete_document failed: {call_err}", True
+    return _as_text({"deleted": document_id, "source_path": expected_path, "outcome": "ok"}), False
