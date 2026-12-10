@@ -474,3 +474,121 @@ def test_decline_scoped_by_path_prefix(db, monkeypatch):
     )
     assert is_error is False
     assert restored == ["doc-c"]
+
+
+# ---------------------------------------------------------------------------
+# delete_document — one hand-uploaded doc, by id
+# ---------------------------------------------------------------------------
+
+
+def _patch_listing(monkeypatch, docs, deleted):
+    async def _get_documents(bucket=None):
+        return {"documents": docs}, None
+
+    async def _delete(node_id, *, bucket):
+        deleted.append(node_id)
+        return True, None
+
+    async def _no_pending(bucket=None):
+        return {"documents": []}, None
+
+    monkeypatch.setattr(client, "get_documents", _get_documents)
+    monkeypatch.setattr(client, "get_documents_pending_delete", _no_pending)
+    monkeypatch.setattr(client, "delete_document", _delete)
+
+
+_STALE = {"id": "doc-stale", "source_path": "skills/x.md"}
+_LIVE = {"id": "doc-live", "source_path": "skills/x.md", "sync_status": "synced"}
+_ARGS = {"bucket": "main", "document_id": "doc-stale", "expected_source_path": "skills/x.md"}
+
+
+def _audit_outcomes(db):
+    rows = db.execute(pending_deletions.TABLE, "SELECT outcome FROM {table}")
+    return [r["outcome"] for r in rows]
+
+
+def test_delete_document_deletes_only_the_named_id(db, monkeypatch):
+    deleted: list[str] = []
+    _patch_listing(monkeypatch, [_STALE, _LIVE], deleted)
+    text, is_err = _run(pending_deletions.delete_document(dict(_ARGS), db, "tester"))
+    assert not is_err, text
+    assert deleted == ["doc-stale"]
+    assert _audit_outcomes(db) == ["ok"]
+
+
+def test_delete_document_refuses_sync_managed_doc(db, monkeypatch):
+    deleted: list[str] = []
+    _patch_listing(monkeypatch, [_STALE, _LIVE], deleted)
+    args = {**_ARGS, "document_id": "doc-live"}
+    text, is_err = _run(pending_deletions.delete_document(args, db, "tester"))
+    assert is_err and "fs-sync managed" in text
+    assert deleted == []
+    assert _audit_outcomes(db) == ["rejected_sync_managed"]
+
+
+def test_delete_document_refuses_path_mismatch_and_unknown_id(db, monkeypatch):
+    deleted: list[str] = []
+    _patch_listing(monkeypatch, [_STALE], deleted)
+    text, is_err = _run(pending_deletions.delete_document({**_ARGS, "expected_source_path": "other.md"}, db, "t"))
+    assert is_err and "mismatch" in text
+    text, is_err = _run(pending_deletions.delete_document({**_ARGS, "document_id": "doc-nope"}, db, "t"))
+    assert is_err and "no document" in text
+    assert deleted == []
+    assert _audit_outcomes(db) == ["rejected_path_mismatch", "rejected_not_found"]
+
+
+def test_delete_document_requires_all_args(db, monkeypatch):
+    deleted: list[str] = []
+    _patch_listing(monkeypatch, [_STALE], deleted)
+    text, is_err = _run(pending_deletions.delete_document({"bucket": "main", "document_id": "doc-stale"}, db, "t"))
+    assert is_err and deleted == []
+
+
+def test_delete_document_refuses_workspace_slug_without_sync_status(db, monkeypatch):
+    deleted: list[str] = []
+    doc = {"id": "doc-stale", "source_path": "skills/x.md", "workspace_slug": "aw"}
+    _patch_listing(monkeypatch, [doc], deleted)
+    text, is_err = _run(pending_deletions.delete_document(dict(_ARGS), db, "t"))
+    assert is_err and "fs-sync managed" in text
+    assert deleted == []
+    assert _audit_outcomes(db) == ["rejected_sync_managed"]
+
+
+def test_delete_document_rechecks_before_delete(db, monkeypatch):
+    deleted: list[str] = []
+    _patch_listing(monkeypatch, [_STALE], deleted)
+    calls = {"n": 0}
+
+    async def _get_documents(bucket=None):
+        calls["n"] += 1
+        doc = dict(_STALE) if calls["n"] == 1 else {**_STALE, "sync_status": "pending_delete"}
+        return {"documents": [doc]}, None
+
+    monkeypatch.setattr(client, "get_documents", _get_documents)
+    text, is_err = _run(pending_deletions.delete_document(dict(_ARGS), db, "t"))
+    assert is_err and deleted == []
+    assert _audit_outcomes(db) == ["rejected_changed_concurrently"]
+
+
+def test_delete_document_rejects_doc_in_pending_set(db, monkeypatch):
+    deleted: list[str] = []
+    _patch_listing(monkeypatch, [_STALE], deleted)
+
+    async def _pend(bucket=None):
+        return {"documents": [{"id": "doc-stale"}]}, None
+
+    monkeypatch.setattr(client, "get_documents_pending_delete", _pend)
+    text, is_err = _run(pending_deletions.delete_document(dict(_ARGS), db, "t"))
+    assert is_err and deleted == []
+    assert _audit_outcomes(db) == ["rejected_changed_concurrently"]
+
+
+def test_delete_document_audits_list_failure_and_missing_args(db, monkeypatch):
+    async def _boom(bucket=None):
+        return None, "timeout"
+
+    monkeypatch.setattr(client, "get_documents", _boom)
+    _, e1 = _run(pending_deletions.delete_document(dict(_ARGS), db, "t"))
+    _, e2 = _run(pending_deletions.delete_document({"bucket": "main"}, db, "t"))
+    assert e1 and e2
+    assert _audit_outcomes(db) == ["failed_list", "rejected_missing_args"]

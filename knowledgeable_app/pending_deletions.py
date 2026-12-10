@@ -462,3 +462,91 @@ async def decline_pending_deletions(args: dict, db, actor: str) -> tuple[str, bo
     )
     payload = {"matched_count": len(matched), "declined": succeeded, "failed": failed, "outcome": outcome}
     return _as_text(payload), bool(failed)
+
+
+async def delete_document(args: dict, db, actor: str) -> tuple[str, bool]:
+    """Delete ONE hand-uploaded document by id — the path the pending-deletion
+    tools cannot serve (a stale duplicate that was never sync-managed has no
+    `pending_delete` mark, so `approve_pending_deletions` never sees it).
+
+    Deliberately narrow, because it is irreversible and addresses by id:
+    `bucket`, `document_id` and `expected_source_path` are all REQUIRED, the
+    document's actual `source_path` must equal `expected_source_path`, and a
+    document that carries any `sync_status` (i.e. is managed by fs-sync) is
+    refused — those go through the two-phase mark/approve flow. Every
+    outcome, rejections included, lands in the same audit table."""
+    bucket = (args.get("bucket") or "").strip()
+    document_id = (args.get("document_id") or "").strip()
+    expected_path = (args.get("expected_source_path") or "").strip()
+    async def _audit(outcome: str, matched: int, ok: int, failed: int, detail: str | None = None) -> None:
+        await run_in_threadpool(
+            _record_audit, db, action="delete_document", actor=actor, bucket=bucket,
+            path_prefix=expected_path, node_ids=[document_id] if document_id else [], expected_count=1,
+            matched_count=matched, succeeded_count=ok, failed_count=failed,
+            outcome=outcome, detail=detail,
+        )
+
+    if not bucket or not document_id or not expected_path:
+        await _audit("rejected_missing_args", 0, 0, 0)
+        return "bucket, document_id and expected_source_path are all required", True
+
+    def _ownership_refusal(d: dict) -> str | None:
+        # fs-sync's upload route stamps `workspace_slug` and leaves
+        # `sync_status` unset, so either marker means "sync-managed".
+        if d.get("sync_status"):
+            return f"sync_status={d.get('sync_status')!r}"
+        if d.get("workspace_slug"):
+            return f"workspace_slug={d.get('workspace_slug')!r}"
+        return None
+
+    async def _find() -> tuple[dict | None, str | None]:
+        data, err = await client.get_documents(bucket=bucket)
+        if err:
+            return None, err
+        return next((d for d in (data or {}).get("documents") or [] if d.get("id") == document_id), None), None
+
+    doc, err = await _find()
+    if err:
+        await _audit("failed_list", 0, 0, 0, json.dumps({"error": err}))
+        return f"delete_document failed to list documents: {err}", True
+    if doc is None:
+        await _audit("rejected_not_found", 0, 0, 0)
+        return f"no document {document_id!r} in bucket {bucket!r} — nothing was deleted", True
+    if (doc.get("source_path") or "") != expected_path:
+        await _audit("rejected_path_mismatch", 1, 0, 0, json.dumps({"actual": doc.get("source_path")}))
+        return (
+            f"source_path mismatch: document {document_id!r} is {doc.get('source_path')!r}, not "
+            f"{expected_path!r} — nothing was deleted"
+        ), True
+    owner = _ownership_refusal(doc)
+    if owner:
+        await _audit("rejected_sync_managed", 1, 0, 0, json.dumps({"ownership": owner}))
+        return (
+            f"document {document_id!r} is fs-sync managed ({owner}) — "
+            "use the pending-deletion flow, not delete_document"
+        ), True
+
+    # Re-validate immediately before the irreversible DELETE: the listing above
+    # is a snapshot, and fs-sync can claim/mark the doc in between. The DELETE
+    # route has no conditional form, so this narrows the window to one round
+    # trip; closing it fully needs a server-side conditional delete.
+    fresh, err = await _find()
+    pend, perr = await client.get_documents_pending_delete(bucket=bucket)
+    pend_ids = {d.get("id") for d in (pend or {}).get("documents") or []}
+    if err or perr or fresh is None or (fresh.get("source_path") or "") != expected_path \
+            or _ownership_refusal(fresh) or document_id in pend_ids:
+        await _audit("rejected_changed_concurrently", 1, 0, 0, json.dumps({"error": err or perr}))
+        return (
+            f"document {document_id!r} changed (or could not be re-verified) before delete — "
+            "nothing was deleted; retry"
+        ), True
+
+    ok, call_err = await client.delete_document(document_id, bucket=bucket)
+    await run_in_threadpool(_reconcile_journal_for_succeeded, db, [doc], [document_id] if ok else [])
+    await _audit(
+        "ok" if ok else "failed", 1, 1 if ok else 0, 0 if ok else 1,
+        None if ok else json.dumps({"error": call_err}),
+    )
+    if not ok:
+        return f"delete_document failed: {call_err}", True
+    return _as_text({"deleted": document_id, "source_path": expected_path, "outcome": "ok"}), False

@@ -116,7 +116,7 @@ def test_all_tools_are_advertised_and_dispatchable():
         "qa_propose_tag_rename", "qa_list_proposals",
         "search_execution_graph", "exec_run_detail",
         "list_pending_deletions", "approve_pending_deletions",
-        "decline_pending_deletions",
+        "decline_pending_deletions", "delete_document",
     }
     # approve/decline need `db` (the audit trail) so they dispatch through
     # their own table — see http_handler.py's `_DISPATCH_WITH_DB` docstring.
@@ -1000,7 +1000,7 @@ def test_initialize_and_tools_list():
     init = _run(http_handler.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
     assert init["result"]["serverInfo"]["name"] == "aw-knowledgeable"
     listed = _run(http_handler.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
-    assert len(listed["result"]["tools"]) == 22
+    assert len(listed["result"]["tools"]) == 23
 
 
 def test_initialized_notification_gets_no_response():
