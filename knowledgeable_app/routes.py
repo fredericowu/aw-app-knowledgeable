@@ -494,14 +494,28 @@ def build_routes(ctx) -> FastAPI:
             existing = await ctx.state.kv.get(key)
             return {**existing, "attached": True} if existing else _overlap_record(tick_id)
         _tick_tasks[tick_id] = True  # reserve before the first await
-        existing = await ctx.state.kv.get(key)
-        if existing and existing.get("status") in ("done", "error"):
+        try:
+            existing = await ctx.state.kv.get(key)
+            if existing and existing.get("status") in ("done", "error"):
+                _tick_tasks.pop(tick_id, None)
+                ctx.state.lease.release(FS_SYNC_TICK_LEASE)
+                return {**existing, "attached": True}
+            if existing:
+                # "running" with the lease free: its worker died, or its
+                # terminal write was dropped. Whether the tick ran is
+                # unknown, and delete marking counts scans, so never start
+                # a second one under the same request_id.
+                _tick_tasks.pop(tick_id, None)
+                ctx.state.lease.release(FS_SYNC_TICK_LEASE)
+                return {"tick_id": tick_id, "status": "abandoned", "attached": True}
+            started = time.time()
+            _tick_tasks[tick_id] = asyncio.create_task(_run_tick_job(tick_id, max_uploads, started))
+        except BaseException:
+            # A failure or cancellation between the reservation and the task
+            # must not leave this worker holding the lease until restart.
             _tick_tasks.pop(tick_id, None)
             ctx.state.lease.release(FS_SYNC_TICK_LEASE)
-            return {**existing, "attached": True}
-        # no record, or a "running" one whose worker died (we hold the lease)
-        started = time.time()
-        _tick_tasks[tick_id] = asyncio.create_task(_run_tick_job(tick_id, max_uploads, started))
+            raise
         return {"tick_id": tick_id, "status": "running", "attached": False}
 
     @app.get("/fs-sync/tick/{tick_id}", dependencies=[Depends(_require_identity)])

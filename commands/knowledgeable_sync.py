@@ -92,7 +92,13 @@ def _attempt(payload: dict, local_client, started: float):
     if status != 200 or not isinstance(body, dict) or "tick_id" not in body:
         return status, body  # error, or an old server that ran the tick inline
     tick_id = body["tick_id"]
+    poll_failures = 0
     while True:
+        if body.get("status") == "abandoned":
+            # A running record whose lease is free: the tick may or may not
+            # have run. Re-POSTing would start a second scan, and delete
+            # marking counts scans, so stop here.
+            raise _Indeterminate("tick outcome unknown, not replayed")
         if body.get("status") == "done":
             return 200, body.get("result") or {}
         if body.get("status") == "error":
@@ -105,13 +111,21 @@ def _attempt(payload: dict, local_client, started: float):
                 "GET", f"{_BASE}/tick/{tick_id}", timeout=_POLL_TIMEOUT_S
             )
         except Exception as exc:  # noqa: BLE001
-            raise _Retry(local_client.describe_error(exc)) from None
+            # The POST was answered, so the tick exists: retry the GET inside
+            # this attempt rather than re-POSTing.
+            if poll_failures >= len(_BACKOFFS) or _now() - started > _DEADLINE_S:
+                raise _Indeterminate(
+                    f"poll failed ({local_client.describe_error(exc)}); tick outcome unknown, not replayed"
+                ) from None
+            _sleep(_BACKOFFS[poll_failures])
+            poll_failures += 1
+            body = {"status": "running"}
+            continue
+        poll_failures = 0
         if status == 404:
             # Outcome unknown: re-POSTing could replay a tick that already
             # ran, so stop here instead of retrying.
             raise _Indeterminate("tick record lost (server restarted?); outcome unknown, not replayed")
-        if isinstance(body, dict) and body.get("status") == "abandoned":
-            raise _Retry("the worker running the tick died")
         if status != 200 or not isinstance(body, dict):
             return status, body
 

@@ -273,21 +273,117 @@ def test_other_worker_poll_and_retry_attach_to_the_running_tick(monkeypatch):
     assert len(calls) == 1
 
 
-def test_abandoned_running_record_is_reported_and_restartable(monkeypatch):
+def test_abandoned_running_record_is_reported_and_never_restarted(monkeypatch):
+    """A running record with a free lease means the tick's outcome is unknown.
+    Delete marking counts scans, so the same request_id must NOT start one."""
+    calls = []
+
     async def fake_run_tick(db, lease, **kw):
+        calls.append(1)
         return {"blocked": False, "created": 1}
 
     monkeypatch.setattr(routes_mod.fs_sync, "run_tick", fake_run_tick)
+    shared = {}
     kv = _FakeKv()
     kv._store["fs_sync_tick_dead"] = {"tick_id": "dead", "status": "running"}
 
     async def scenario(ac, ctx):
         assert (await ac.get("/fs-sync/tick/dead")).json()["status"] == "abandoned"
         again = (await ac.post("/fs-sync/run", json={"wait": False, "request_id": "dead"})).json()
-        assert again["attached"] is False
-        return (await _wait_done(ac, "dead"))["status"]
+        assert again["status"] == "abandoned"
+        await asyncio.sleep(0.05)
 
-    assert _drive(scenario, kv=kv) == "done"
+    _drive(scenario, kv=kv, lease_shared=shared)
+    assert calls == []
+    assert routes_mod._tick_tasks == {} and shared == {}  # reservation rolled back
+
+
+def test_dropped_terminal_write_on_another_worker_does_not_start_a_second_tick(monkeypatch):
+    calls = []
+
+    async def fake_run_tick(db, lease, **kw):
+        calls.append(1)
+        return {"blocked": False, "created": 1}
+
+    monkeypatch.setattr(routes_mod.fs_sync, "run_tick", fake_run_tick)
+    kv = _FakeKv()
+    orig_put = kv.put
+    puts = []
+
+    async def put_once(name, value, ttl):  # the "running" write lands, the terminal one is dropped
+        puts.append(name)
+        if len(puts) == 1:
+            await orig_put(name, value, ttl)
+
+    kv.put = put_once
+
+    async def scenario(ac, ctx):
+        await ac.post("/fs-sync/run", json={"wait": False, "request_id": "w1"})
+        for _ in range(100):
+            if not routes_mod._tick_tasks:
+                break
+            await asyncio.sleep(0.01)
+        routes_mod._tick_results.clear()  # a different worker: empty registries
+        assert kv._store["fs_sync_tick_w1"]["status"] == "running"
+        retry = (await ac.post("/fs-sync/run", json={"wait": False, "request_id": "w1"})).json()
+        assert retry["status"] == "abandoned"
+        await asyncio.sleep(0.05)
+
+    _drive(scenario, kv=kv)
+    assert calls == [1]
+
+
+@pytest.mark.parametrize("exc", [RuntimeError("kv down"), asyncio.CancelledError()])
+def test_failure_after_reservation_rolls_back_registry_and_lease(exc):
+    shared = {}
+    kv = _FakeKv()
+
+    async def boom(name):
+        raise exc
+
+    kv.get = boom
+
+    async def scenario(ac, ctx):
+        with pytest.raises((RuntimeError, asyncio.CancelledError)):
+            await ac.post("/fs-sync/run", json={"wait": False, "request_id": "r1"})
+
+    _drive(scenario, kv=kv, lease_shared=shared)
+    assert routes_mod._tick_tasks == {}
+    assert shared == {}  # lease free again
+
+
+def test_second_tick_in_one_worker_overlaps_even_with_a_reentrant_lease(monkeypatch):
+    """lease.claim is re-entrant per worker, so run_tick needs its own guard."""
+    from knowledgeable_app import fs_sync
+
+    gate = {}
+    started = []
+
+    async def fake_locked(*a, **kw):
+        started.append(1)
+        gate["ev"] = asyncio.Event()
+        await gate["ev"].wait()
+        return {"blocked": False}
+
+    monkeypatch.setattr(fs_sync, "_run_tick_locked", fake_locked)
+
+    async def main():
+        lease = _FakeLease({})
+        first = asyncio.create_task(fs_sync.run_tick(object(), lease, workspace_slug="w"))
+        await asyncio.sleep(0.01)
+        second = await fs_sync.run_tick(object(), lease, workspace_slug="w")
+        assert second["blocked"] is True and "already in progress" in second["reason"]
+        gate["ev"].set()
+        assert (await first)["blocked"] is False
+        gate["ev"] = None
+        # flag cleared: a later tick runs
+        again = asyncio.create_task(fs_sync.run_tick(object(), lease, workspace_slug="w"))
+        await asyncio.sleep(0.01)
+        gate["ev"].set()
+        assert (await again)["blocked"] is False
+
+    asyncio.new_event_loop().run_until_complete(main())
+    assert len(started) == 2
 
 
 def test_dropped_kv_write_does_not_lose_the_result(monkeypatch):
@@ -384,15 +480,47 @@ def test_lost_tick_record_is_indeterminate_not_replayed(capsys):
     assert "not replayed" in capsys.readouterr().err
 
 
-def test_abandoned_tick_restarts_with_same_request_id(_fast):
+def test_abandoned_poll_exits_75_without_a_second_post(capsys):
     fc = _FakeLocalClient([
         (200, {"tick_id": "x", "status": "running"}),
         (200, {"tick_id": "x", "status": "abandoned"}),
-        (200, {"tick_id": "x", "status": "running", "attached": False}),
+    ])
+    assert cmd._run_tick({}, fc) == 75
+    assert [c[0] for c in fc.calls] == ["POST", "GET"]
+    assert "tick outcome unknown, not replayed" in capsys.readouterr().err
+
+
+def test_abandoned_on_the_post_exits_75_at_once(capsys):
+    fc = _FakeLocalClient([(200, {"tick_id": "x", "status": "abandoned", "attached": True})])
+    assert cmd._run_tick({}, fc) == 75
+    assert [c[0] for c in fc.calls] == ["POST"]
+    assert "not replayed" in capsys.readouterr().err
+
+
+def test_poll_transport_failure_retries_the_get_not_the_post(_fast):
+    fc = _FakeLocalClient([
+        (200, {"tick_id": "x", "status": "running"}),
+        httpx.ReadTimeout(""),
+        (200, {"tick_id": "x", "status": "running"}),
         (200, {"tick_id": "x", "status": "done", "result": {"blocked": False}}),
     ])
     assert cmd._run_tick({}, fc) == 0
-    assert len({c[2]["request_id"] for c in fc.calls if c[0] == "POST"}) == 1
+    assert [c[0] for c in fc.calls] == ["POST", "GET", "GET", "GET"]
+
+
+def test_poll_failures_exhaust_to_75_without_reposting(capsys):
+    fc = _FakeLocalClient([(200, {"tick_id": "x", "status": "running"})] + [httpx.ConnectError("refused")] * 4)
+    assert cmd._run_tick({}, fc) == 75
+    assert [c[0] for c in fc.calls].count("POST") == 1
+
+
+def test_latched_valve_path_exit_1_touches_nothing_but_run_and_tick(capsys):
+    fc = _FakeLocalClient([
+        (200, {"tick_id": "x", "status": "running"}),
+        (200, {"tick_id": "x", "status": "done", "result": {"blocked": True, "valve_tripped": True, "reason": "latched"}}),
+    ])
+    assert cmd._run_tick({}, fc) == 1
+    assert all(c[1].endswith("/run") or "/tick/" in c[1] for c in fc.calls)  # never valve/clear
 
 
 def test_http_error_is_exit_1_not_retried(capsys):
