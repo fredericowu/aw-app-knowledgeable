@@ -429,17 +429,14 @@ def build_routes(ctx) -> FastAPI:
             # `run_tick`'s own fail-closed default only protects a caller
             # that skips this kwarg entirely (see that function's docstring).
             "delete_policy": ctx.config.get("delete_policy"),
-            "valve_latched": bool(await ctx.state.kv.get(FS_SYNC_VALVE_KV_NAME)),
+            # Resolved inside run_tick's lease (a callable), and the trip is
+            # persisted inside it too (`on_valve_trip`) — one critical section.
+            "valve_latched": _valve_latched_for_tick,
+            "on_valve_trip": _persist_valve_trip,
         }
         if max_uploads is not None:
             kwargs["max_uploads"] = int(max_uploads)
         result = await fs_sync.run_tick(ctx.db, ctx.state.lease, **kwargs)
-        if result.get("valve_tripped"):
-            await ctx.state.kv.put(
-                FS_SYNC_VALVE_KV_NAME,
-                {"reason": result.get("reason")},
-                ttl=FS_SYNC_VALVE_KV_TTL,
-            )
         return result
 
     def _overlap_record(tick_id: str) -> dict:
@@ -469,6 +466,53 @@ def build_routes(ctx) -> FastAPI:
         finally:
             _tick_tasks.pop(tick_id, None)
             ctx.state.lease.release(FS_SYNC_TICK_LEASE)
+
+    async def _valve_latch_state() -> tuple[bool | None, object]:
+        """Tri-state read of the §7 latch: True / False / None (unknown).
+        Latched if EITHER the KV cache or the durable audit table says so;
+        clear only if both were readable and say so. A degraded facade or an
+        exception on either read is unknown — never False, because the KV
+        facade returns None for both a Redis error and a lost key."""
+        kv_value, kv_ok = None, True
+        try:
+            if getattr(ctx.state, "degraded", False):
+                kv_ok = False
+            else:
+                kv_value = await ctx.state.kv.get(FS_SYNC_VALVE_KV_NAME)
+                if getattr(ctx.state, "degraded", False):
+                    kv_ok = False  # the get itself tripped the breaker
+        except Exception:  # noqa: BLE001
+            log.exception("fs-sync: valve latch KV read failed")
+            kv_ok = False
+        db_latched, db_ok = False, True
+        try:
+            db_latched = await pending_deletions.valve_latch_in_db(ctx.db)
+        except Exception:  # noqa: BLE001
+            log.exception("fs-sync: valve latch audit-table read failed")
+            db_ok = False
+        if kv_value or db_latched:
+            return True, kv_value
+        if kv_ok and db_ok:
+            return False, None
+        return None, None
+
+    async def _valve_latched_for_tick() -> bool | None:
+        return (await _valve_latch_state())[0]
+
+    async def _persist_valve_trip(result: dict) -> None:
+        """Durable first, KV cache second. Skip the audit insert only when
+        the DB itself confirms a latch already stands — a KV-only latch (or a
+        failed earlier insert) must not suppress persistence."""
+        try:
+            if not await pending_deletions.valve_latch_in_db(ctx.db):
+                await pending_deletions.record_valve_trip(
+                    ctx.db, result.get("reason"), bucket=bulk_ingest.BUCKET,
+                )
+        except Exception:  # noqa: BLE001 — still try the KV cache below
+            log.exception("fs-sync: could not persist valve_trip audit row")
+        await ctx.state.kv.put(
+            FS_SYNC_VALVE_KV_NAME, {"reason": result.get("reason")}, ttl=FS_SYNC_VALVE_KV_TTL,
+        )
 
     @app.post("/fs-sync/run", dependencies=[Depends(_require_identity)])
     async def fs_sync_run(data: dict = Body(default={})) -> dict:
@@ -528,7 +572,7 @@ def build_routes(ctx) -> FastAPI:
         — one audit trail for every action on the deletion gate, not a
         second one for this route."""
         actor = _caller_actor(request)
-        was_latched = bool(await ctx.state.kv.get(FS_SYNC_VALVE_KV_NAME))
+        was_latched = (await _valve_latch_state())[0]  # None = unknown, never False
         await ctx.state.kv.delete(FS_SYNC_VALVE_KV_NAME)
         await pending_deletions.record_valve_clear(ctx.db, actor, bucket=bulk_ingest.BUCKET)
         return {"cleared": True, "was_latched": was_latched, "actor": actor}
@@ -538,7 +582,12 @@ def build_routes(ctx) -> FastAPI:
         payload = await run_in_threadpool(
             fs_sync.status, ctx.db, ctx.config.get("sync_quiet_rules"), ctx.config.get("delete_policy"),
         )
-        payload["valve_tripped"] = await ctx.state.kv.get(FS_SYNC_VALVE_KV_NAME)
+        latched, kv_value = await _valve_latch_state()
+        payload["valve_latch"] = "unknown" if latched is None else latched
+        if latched is None:
+            payload["valve_tripped"] = "unknown"
+        else:
+            payload["valve_tripped"] = (kv_value or {"reason": "recovered from audit table"}) if latched else None
         return payload
 
     @app.get("/fs-sync/report", dependencies=[Depends(_require_identity)])
