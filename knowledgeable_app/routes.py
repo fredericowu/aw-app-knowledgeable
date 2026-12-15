@@ -447,21 +447,23 @@ def build_routes(ctx) -> FastAPI:
 
     async def _run_tick_job(tick_id: str, max_uploads, started: float) -> None:
         record = {"tick_id": tick_id, "status": "running", "started_at": started}
+        # Cleanup is unconditional for the whole job lifetime: a cancellation
+        # (CancelledError is not an Exception) must not leave the reservation
+        # or the lease held until worker restart.
         try:
-            await ctx.state.kv.put(FS_SYNC_TICK_KV_PREFIX + tick_id, record, ttl=FS_SYNC_TICK_KV_TTL)
-            result = await _execute_fs_sync_tick(max_uploads)
-            record = {**record, "status": "done", "result": result}
-        except Exception as exc:  # noqa: BLE001 — recorded, never lost with the task
-            logging.getLogger(__name__).exception("fs-sync background tick %s failed", tick_id)
-            record = {**record, "status": "error", "error": f"{type(exc).__name__}: {exc}"}
-        record["finished_at"] = time.time()
-        # The terminal result is kept in-process first: ctx.state.kv swallows
-        # Redis write failures, and a lost result would make the CLI replay a
-        # tick that already ran. Shared KV serves the other workers.
-        _tick_results[tick_id] = record
-        while len(_tick_results) > FS_SYNC_TICK_RESULTS_KEPT:
-            _tick_results.pop(next(iter(_tick_results)))
-        try:
+            try:
+                result = await _execute_fs_sync_tick(max_uploads)
+                record = {**record, "status": "done", "result": result}
+            except Exception as exc:  # noqa: BLE001 — recorded, never lost with the task
+                logging.getLogger(__name__).exception("fs-sync background tick %s failed", tick_id)
+                record = {**record, "status": "error", "error": f"{type(exc).__name__}: {exc}"}
+            record["finished_at"] = time.time()
+            # The terminal result is kept in-process first: ctx.state.kv swallows
+            # Redis write failures, and a lost result would make the CLI replay a
+            # tick that already ran. Shared KV serves the other workers.
+            _tick_results[tick_id] = record
+            while len(_tick_results) > FS_SYNC_TICK_RESULTS_KEPT:
+                _tick_results.pop(next(iter(_tick_results)))
             await ctx.state.kv.put(FS_SYNC_TICK_KV_PREFIX + tick_id, record, ttl=FS_SYNC_TICK_KV_TTL)
         finally:
             _tick_tasks.pop(tick_id, None)
@@ -538,14 +540,41 @@ def build_routes(ctx) -> FastAPI:
             existing = await ctx.state.kv.get(key)
             return {**existing, "attached": True} if existing else _overlap_record(tick_id)
         _tick_tasks[tick_id] = True  # reserve before the first await
-        existing = await ctx.state.kv.get(key)
-        if existing and existing.get("status") in ("done", "error"):
+        try:
+            existing = await ctx.state.kv.get(key)
+            if existing and existing.get("status") in ("done", "error"):
+                _tick_tasks.pop(tick_id, None)
+                ctx.state.lease.release(FS_SYNC_TICK_LEASE)
+                return {**existing, "attached": True}
+            if existing:
+                # "running" with the lease free: its worker died, or its
+                # terminal write was dropped. Whether the tick ran is
+                # unknown, and delete marking counts scans, so never start
+                # a second one under the same request_id.
+                _tick_tasks.pop(tick_id, None)
+                ctx.state.lease.release(FS_SYNC_TICK_LEASE)
+                return {"tick_id": tick_id, "status": "abandoned", "attached": True}
+            started = time.time()
+            # The "running" record is the durable reservation that stops a retry
+            # on another worker from re-running this request_id. The KV facade
+            # swallows write failures, so confirm it by reading it back and
+            # refuse to scan without it: delete marking counts scans.
+            await ctx.state.kv.put(
+                key, {"tick_id": tick_id, "status": "running", "started_at": started},
+                ttl=FS_SYNC_TICK_KV_TTL,
+            )
+            if not await ctx.state.kv.get(key):
+                _tick_tasks.pop(tick_id, None)
+                ctx.state.lease.release(FS_SYNC_TICK_LEASE)
+                return {"tick_id": tick_id, "status": "error", "attached": False,
+                        "error": "could not record the tick reservation; no scan was started"}
+            _tick_tasks[tick_id] = asyncio.create_task(_run_tick_job(tick_id, max_uploads, started))
+        except BaseException:
+            # A failure or cancellation between the reservation and the task
+            # must not leave this worker holding the lease until restart.
             _tick_tasks.pop(tick_id, None)
             ctx.state.lease.release(FS_SYNC_TICK_LEASE)
-            return {**existing, "attached": True}
-        # no record, or a "running" one whose worker died (we hold the lease)
-        started = time.time()
-        _tick_tasks[tick_id] = asyncio.create_task(_run_tick_job(tick_id, max_uploads, started))
+            raise
         return {"tick_id": tick_id, "status": "running", "attached": False}
 
     @app.get("/fs-sync/tick/{tick_id}", dependencies=[Depends(_require_identity)])

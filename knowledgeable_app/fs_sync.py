@@ -1083,6 +1083,9 @@ def _empty_result(blocked: bool, reason: str | None = None, **extra) -> dict:
     return result
 
 
+_tick_in_flight = False
+
+
 async def run_tick(
     db, lease, *, max_uploads: int = MAX_UPLOADS_PER_TICK, workspace_slug: str = "",
     quiet_rules: str | None = None, delete_policy: str | None = None,
@@ -1120,10 +1123,16 @@ async def run_tick(
         return _empty_result(
             True, "AW_WORKSPACE is unset — refusing to run with a defaulted workspace_slug (§6)",
         )
-    if not lease.claim(LEASE_NAME):
+    # lease.claim is re-entrant per worker (state_facade), so a second tick in
+    # THIS process would be handed the lease the first one holds. Delete
+    # marking counts scans, so two overlapping scans must never happen: guard
+    # in-process first. No await between the check and the set.
+    global _tick_in_flight
+    if _tick_in_flight or not lease.claim(LEASE_NAME):
         return _empty_result(
             True, "another fs-sync tick is already in progress — wait for it to finish",
         )
+    _tick_in_flight = True
     try:
         if callable(valve_latched):
             valve_latched = await valve_latched()
@@ -1135,6 +1144,7 @@ async def run_tick(
             await on_valve_trip(result)
         return result
     finally:
+        _tick_in_flight = False
         lease.release(LEASE_NAME)
 
 
