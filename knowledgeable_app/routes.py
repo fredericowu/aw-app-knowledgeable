@@ -21,8 +21,11 @@ deliberate operational step outside this repo (``POST
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
+import time
+import uuid
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -100,6 +103,13 @@ GIT_STATE_KV_TTL = 60 * 60 * 24
 #: now goes away is the audited `POST /fs-sync/valve/clear` below.
 FS_SYNC_VALVE_KV_NAME = "fs_sync_valve_tripped"
 FS_SYNC_VALVE_KV_TTL = 60 * 60 * 24 * 365 * 100  # ~100 years — see note above
+
+#: wait:false ticks — the record a poller reads, keyed by the caller's
+#: request_id. Short TTL: it only has to outlive the CLI's own deadline.
+FS_SYNC_TICK_KV_PREFIX = "fs_sync_tick:"
+FS_SYNC_TICK_KV_TTL = 60 * 60
+#: Live background tick tasks (strong refs: an un-referenced task can be GC'd).
+_tick_tasks: dict[str, "asyncio.Task"] = {}
 
 
 def _caller_actor(request: Request) -> str:
@@ -397,9 +407,9 @@ def build_routes(ctx) -> FastAPI:
     # change needs, same as card A's deploy-then-verify split).
     # ------------------------------------------------------------------
 
-    @app.post("/fs-sync/run", dependencies=[Depends(_require_identity)])
-    async def fs_sync_run(data: dict = Body(default={})) -> dict:
-        max_uploads = data.get("max_uploads")
+    async def _execute_fs_sync_tick(max_uploads) -> dict:
+        """One tick, valve latch read and written HERE (never by a caller),
+        so the sync and background doors share the one gate."""
         kwargs = {
             "workspace_slug": workspace_env("AW_WORKSPACE"),
             # §20.5 — the single config seam: absent (None) behaves exactly
@@ -423,6 +433,46 @@ def build_routes(ctx) -> FastAPI:
                 ttl=FS_SYNC_VALVE_KV_TTL,
             )
         return result
+
+    async def _run_tick_job(tick_id: str, max_uploads, started: float) -> None:
+        record = {"tick_id": tick_id, "status": "running", "started_at": started}
+        try:
+            result = await _execute_fs_sync_tick(max_uploads)
+            record.update(status="done", result=result)
+        except Exception as exc:  # noqa: BLE001 — recorded, never lost with the task
+            logging.getLogger(__name__).exception("fs-sync background tick %s failed", tick_id)
+            record.update(status="error", error=f"{type(exc).__name__}: {exc}")
+        record["finished_at"] = time.time()
+        try:
+            await ctx.state.kv.put(FS_SYNC_TICK_KV_PREFIX + tick_id, record, ttl=FS_SYNC_TICK_KV_TTL)
+        finally:
+            _tick_tasks.pop(tick_id, None)
+
+    @app.post("/fs-sync/run", dependencies=[Depends(_require_identity)])
+    async def fs_sync_run(data: dict = Body(default={})) -> dict:
+        max_uploads = data.get("max_uploads")
+        if data.get("wait", True):
+            return await _execute_fs_sync_tick(max_uploads)
+        # wait:false — start (or attach to) a background tick keyed by the
+        # caller's request_id, so a retried POST never starts a second tick.
+        tick_id = str(data.get("request_id") or uuid.uuid4().hex)
+        if tick_id in _tick_tasks:
+            return {"tick_id": tick_id, "status": "running", "attached": True}
+        existing = await ctx.state.kv.get(FS_SYNC_TICK_KV_PREFIX + tick_id)
+        if existing:
+            return {**existing, "attached": True}
+        started = time.time()
+        _tick_tasks[tick_id] = asyncio.create_task(_run_tick_job(tick_id, max_uploads, started))
+        return {"tick_id": tick_id, "status": "running", "attached": False}
+
+    @app.get("/fs-sync/tick/{tick_id}", dependencies=[Depends(_require_identity)])
+    async def fs_sync_tick_status(tick_id: str) -> dict:
+        record = await ctx.state.kv.get(FS_SYNC_TICK_KV_PREFIX + tick_id)
+        if record:
+            return record
+        if tick_id in _tick_tasks:
+            return {"tick_id": tick_id, "status": "running"}
+        raise HTTPException(status_code=404, detail="unknown tick_id")
 
     @app.post("/fs-sync/valve/clear", dependencies=[Depends(_require_identity)])
     async def fs_sync_valve_clear(request: Request) -> dict:
