@@ -73,6 +73,9 @@ class _FakeLease:
     def release(self, name: str) -> None:
         self._held = False
 
+    def is_held(self, name: str) -> bool:
+        return self._held
+
 
 @pytest.fixture(autouse=True)
 def _workspace_home(tmp_path, monkeypatch):
@@ -784,6 +787,8 @@ def test_fs_sync_run_threads_delete_policy_and_proven_latch_state(route_ctx, mon
 
     async def fake_run_tick(db, lease, **kwargs):
         captured.update(kwargs)
+        if callable(kwargs["valve_latched"]):
+            captured["valve_latched"] = await kwargs["valve_latched"]()
         return {"blocked": False}
 
     monkeypatch.setattr(routes_mod.fs_sync, "run_tick", fake_run_tick)
@@ -1077,6 +1082,8 @@ def _capture_run_tick(monkeypatch):
 
     async def fake_run_tick(db, lease, **kwargs):
         captured.update(kwargs)
+        if callable(kwargs["valve_latched"]):
+            captured["valve_latched"] = await kwargs["valve_latched"]()
         return {"blocked": False}
 
     monkeypatch.setattr(routes_mod.fs_sync, "run_tick", fake_run_tick)
@@ -1148,7 +1155,9 @@ def test_tripped_tick_persists_a_valve_trip_audit_row(route_ctx, monkeypatch):
     tc, ctx = route_ctx
 
     async def tripped(db, lease, **kwargs):
-        return {"valve_tripped": True, "reason": "too many"}
+        res = {"valve_tripped": True, "reason": "too many"}
+        await kwargs["on_valve_trip"](res)
+        return res
 
     monkeypatch.setattr(routes_mod.fs_sync, "run_tick", tripped)
     tc.post("/fs-sync/run")
@@ -1190,3 +1199,59 @@ def test_unknown_latch_suspends_auto_approve_end_to_end(tmp_path, monkeypatch):
     ))
     assert "auto_approve_suspended" in result or result.get("blocked")
     assert deleted == []
+
+
+def test_kv_only_latch_does_not_suppress_durable_trip_persistence(route_ctx, monkeypatch):
+    """Review finding 1: a pre-existing KV latch (pre-deploy, or a failed
+    earlier insert) must not stop a fresh trip from reaching the DB."""
+    tc, ctx = route_ctx
+    _run(ctx.state.kv.put(routes_mod.FS_SYNC_VALVE_KV_NAME, {"reason": "old"}, ttl=60))
+
+    async def tripped(db, lease, **kwargs):
+        res = {"valve_tripped": True, "reason": "fresh"}
+        await kwargs["on_valve_trip"](res)
+        return res
+
+    monkeypatch.setattr(routes_mod.fs_sync, "run_tick", tripped)
+    tc.post("/fs-sync/run")
+    assert [r["action"] for r in _audit_rows(ctx.db)] == ["valve_trip"]
+    _run(ctx.state.kv.delete(routes_mod.FS_SYNC_VALVE_KV_NAME))  # key lost afterwards
+    assert tc.get("/fs-sync/status").json()["valve_latch"] is True
+
+
+def test_latch_is_resolved_and_trip_persisted_inside_the_lease(monkeypatch):
+    """Review finding 2: latch read, tick and trip persistence share one
+    lease critical section — the lease is still held when each runs."""
+    lease = _FakeLease()
+    held = {}
+
+    async def locked(*a, **k):
+        return {"valve_tripped": True, "reason": "r"}
+
+    monkeypatch.setattr(fs_sync, "_run_tick_locked", locked)
+
+    async def latched():
+        held["latch_read"] = lease.is_held(fs_sync.LEASE_NAME)
+        return False
+
+    async def on_trip(result):
+        held["persist"] = lease.is_held(fs_sync.LEASE_NAME)
+
+    _run(fs_sync.run_tick(_FakeDb(), lease, workspace_slug="aw", valve_latched=latched, on_valve_trip=on_trip))
+    assert held == {"latch_read": True, "persist": True}
+    assert not lease.is_held(fs_sync.LEASE_NAME)
+
+
+def test_clock_rollback_does_not_reorder_a_newer_trip_before_an_older_clear(monkeypatch):
+    """Review finding 3: a trip recorded after a clear stays newer even when
+    time.time() went backwards; a tie also favours the latch."""
+    db = _FakeDb()
+    monkeypatch.setattr(pending_deletions.time, "time", lambda: 200.0)
+    _run(pending_deletions.record_valve_clear(db, "op", bucket="main"))
+    monkeypatch.setattr(pending_deletions.time, "time", lambda: 199.0)  # clock stepped back
+    _run(pending_deletions.record_valve_trip(db, "r", bucket="main"))
+    assert _run(pending_deletions.valve_latch_in_db(db)) is True
+    # same instant twice: trip then clear must still read clear
+    monkeypatch.setattr(pending_deletions.time, "time", lambda: 199.0)
+    _run(pending_deletions.record_valve_clear(db, "op", bucket="main"))
+    assert _run(pending_deletions.valve_latch_in_db(db)) is False

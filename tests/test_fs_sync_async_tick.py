@@ -149,7 +149,9 @@ def test_wait_false_runs_once_and_same_request_id_attaches(monkeypatch):
 
 def test_background_tick_trips_and_keeps_the_valve_latch(monkeypatch):
     async def fake_run_tick(db, lease, **kw):
-        return {"blocked": True, "valve_tripped": True, "reason": "guard 2 tripped"}
+        res = {"blocked": True, "valve_tripped": True, "reason": "guard 2 tripped"}
+        await kw["on_valve_trip"](res)  # real run_tick calls this inside its lease
+        return res
 
     monkeypatch.setattr(routes_mod.fs_sync, "run_tick", fake_run_tick)
 
@@ -167,7 +169,10 @@ def test_latched_valve_is_passed_to_background_tick_and_never_cleared(monkeypatc
 
     async def fake_run_tick(db, lease, **kw):
         seen.update(kw)
-        return {"blocked": True, "valve_tripped": True, "reason": "still latched"}
+        seen["valve_latched"] = await kw["valve_latched"]()  # resolved inside the lease
+        res = {"blocked": True, "valve_tripped": True, "reason": "still latched"}
+        await kw["on_valve_trip"](res)
+        return res
 
     monkeypatch.setattr(routes_mod.fs_sync, "run_tick", fake_run_tick)
 

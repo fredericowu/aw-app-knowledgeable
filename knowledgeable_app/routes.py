@@ -429,24 +429,14 @@ def build_routes(ctx) -> FastAPI:
             # `run_tick`'s own fail-closed default only protects a caller
             # that skips this kwarg entirely (see that function's docstring).
             "delete_policy": ctx.config.get("delete_policy"),
-            "valve_latched": (await _valve_latch_state())[0],
+            # Resolved inside run_tick's lease (a callable), and the trip is
+            # persisted inside it too (`on_valve_trip`) — one critical section.
+            "valve_latched": _valve_latched_for_tick,
+            "on_valve_trip": _persist_valve_trip,
         }
         if max_uploads is not None:
             kwargs["max_uploads"] = int(max_uploads)
         result = await fs_sync.run_tick(ctx.db, ctx.state.lease, **kwargs)
-        if result.get("valve_tripped"):
-            if kwargs["valve_latched"] is not True:
-                try:
-                    await pending_deletions.record_valve_trip(
-                        ctx.db, result.get("reason"), bucket=bulk_ingest.BUCKET,
-                    )
-                except Exception:  # noqa: BLE001 — still try the KV cache below
-                    log.exception("fs-sync: could not persist valve_trip audit row")
-            await ctx.state.kv.put(
-                FS_SYNC_VALVE_KV_NAME,
-                {"reason": result.get("reason")},
-                ttl=FS_SYNC_VALVE_KV_TTL,
-            )
         return result
 
     def _overlap_record(tick_id: str) -> dict:
@@ -505,6 +495,24 @@ def build_routes(ctx) -> FastAPI:
         if kv_ok and db_ok:
             return False, None
         return None, None
+
+    async def _valve_latched_for_tick() -> bool | None:
+        return (await _valve_latch_state())[0]
+
+    async def _persist_valve_trip(result: dict) -> None:
+        """Durable first, KV cache second. Skip the audit insert only when
+        the DB itself confirms a latch already stands — a KV-only latch (or a
+        failed earlier insert) must not suppress persistence."""
+        try:
+            if not await pending_deletions.valve_latch_in_db(ctx.db):
+                await pending_deletions.record_valve_trip(
+                    ctx.db, result.get("reason"), bucket=bulk_ingest.BUCKET,
+                )
+        except Exception:  # noqa: BLE001 — still try the KV cache below
+            log.exception("fs-sync: could not persist valve_trip audit row")
+        await ctx.state.kv.put(
+            FS_SYNC_VALVE_KV_NAME, {"reason": result.get("reason")}, ttl=FS_SYNC_VALVE_KV_TTL,
+        )
 
     @app.post("/fs-sync/run", dependencies=[Depends(_require_identity)])
     async def fs_sync_run(data: dict = Body(default={})) -> dict:

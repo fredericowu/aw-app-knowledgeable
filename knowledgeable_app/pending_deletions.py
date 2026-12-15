@@ -100,6 +100,7 @@ def _record_audit(
     failed_count: int,
     outcome: str,
     detail: str | None = None,
+    ts: float | None = None,
 ) -> None:
     """Sync — a blocking `db.execute` round trip, same as every other
     `ctx.db` write in this app. Callers running on the event loop must wrap
@@ -114,7 +115,7 @@ def _record_audit(
         ":expected_count, :matched_count, :succeeded_count, :failed_count, :outcome, :detail)",
         {
             "id": uuid.uuid4().hex,
-            "ts": time.time(),
+            "ts": time.time() if ts is None else ts,
             "action": action,
             "actor": actor,
             "bucket": bucket,
@@ -266,32 +267,38 @@ def _reconcile_journal_for_succeeded(db, matched: list[dict], succeeded: list[st
     return cleared
 
 
+def _record_valve_event(db, action: str, actor: str, bucket: str, outcome: str, detail: str | None = None) -> None:
+    """Valve rows get a ts strictly greater than every earlier valve row, so
+    a backwards wall-clock step can never reorder a trip before a clear it
+    followed (`time.time()` is not monotonic)."""
+    _ensure_table(db)
+    rows = db.execute(
+        TABLE, "SELECT MAX(ts) AS ts FROM {table} WHERE action IN ('valve_trip', 'valve_clear')",
+    )
+    prev = next(iter(rows), None)
+    prev_ts = (prev["ts"] if prev is not None else None) or 0.0
+    _record_audit(
+        db, action=action, actor=actor, bucket=bucket,
+        path_prefix=None, node_ids=None, expected_count=None,
+        matched_count=0, succeeded_count=0, failed_count=0, outcome=outcome,
+        detail=detail, ts=max(time.time(), prev_ts + 0.001),
+    )
+
+
 async def record_valve_clear(db, actor: str, *, bucket: str) -> None:
     """§21.2 — the only non-MCP writer into this module's audit table: the
     audited `POST /fs-sync/valve/clear` route in `routes.py`. A thin entry
-    point rather than that route reaching into `_record_audit` directly
-    (this module's own convention of a leading underscore on it), so the
-    §7 valve latch's own clear lands in the SAME audit trail as every
-    approve/decline — one log for every action on the deletion gate, not a
-    second one grown in `routes.py`. No scope or counts apply to clearing
-    a latch, so every count/scope field here is the fixed "no-op" shape."""
-    await run_in_threadpool(
-        _record_audit, db, action="valve_clear", actor=actor, bucket=bucket,
-        path_prefix=None, node_ids=None, expected_count=None,
-        matched_count=0, succeeded_count=0, failed_count=0, outcome="ok",
-    )
+    point rather than that route reaching into `_record_audit` directly,
+    so the §7 valve latch's own clear lands in the SAME audit trail as every
+    approve/decline. No scope or counts apply to clearing a latch."""
+    await run_in_threadpool(_record_valve_event, db, "valve_clear", actor, bucket, "ok")
 
 
 async def record_valve_trip(db, reason: str | None, *, bucket: str, actor: str = "fs-sync") -> None:
     """Durable half of the §7 valve latch. The KV entry is only a cache — Redis
     errors and a lost key both read as a miss — so every trip is also written
     to this audit table; `valve_latch_in_db` derives the latch from it."""
-    await run_in_threadpool(
-        _record_audit, db, action="valve_trip", actor=actor, bucket=bucket,
-        path_prefix=None, node_ids=None, expected_count=None,
-        matched_count=0, succeeded_count=0, failed_count=0, outcome="tripped",
-        detail=reason,
-    )
+    await run_in_threadpool(_record_valve_event, db, "valve_trip", actor, bucket, "tripped", reason)
 
 
 def _valve_latch_in_db(db) -> bool:
@@ -304,7 +311,8 @@ def _valve_latch_in_db(db) -> bool:
     latest = {r["action"]: r["ts"] for r in rows}
     if "valve_trip" not in latest:
         return False
-    return latest["valve_trip"] > latest.get("valve_clear", 0.0)
+    # A tie favours the latch (fail closed); writers already keep valve ts strictly increasing.
+    return latest["valve_trip"] >= latest.get("valve_clear", 0.0)
 
 
 async def valve_latch_in_db(db) -> bool:

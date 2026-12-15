@@ -1015,7 +1015,8 @@ def _empty_result(blocked: bool, reason: str | None = None, **extra) -> dict:
 async def run_tick(
     db, lease, *, max_uploads: int = MAX_UPLOADS_PER_TICK, workspace_slug: str = "",
     quiet_rules: str | None = None, delete_policy: str | None = None,
-    valve_latched: bool | None = None,
+    valve_latched: "bool | None | Callable[[], Awaitable[bool | None]]" = None,
+    on_valve_trip: "Callable[[dict], Awaitable[None]] | None" = None,
 ) -> dict:
     """One bounded tick. §6: refuses to run at all when `workspace_slug`
     is empty — a quarter of the path-keyed document identity, so a
@@ -1037,7 +1038,13 @@ async def run_tick(
     `_auto_approve_pending` pass, below. `valve_latched` (§21.2) defaults
     to ``None`` = unknown = auto-approve DISABLED — a caller that doesn't
     prove the §7 valve latch is clear gets marking-only behaviour. Fail
-    closed: an unknown latch state must never permit an automatic delete."""
+    closed: an unknown latch state must never permit an automatic delete.
+
+    `valve_latched` may also be an async callable, resolved INSIDE the lease,
+    and `on_valve_trip` (async) runs inside the lease too, before release —
+    so latch evaluation, the tick and trip persistence are one critical
+    section and a concurrent request cannot read "clear" between a trip and
+    its persistence."""
     if not workspace_slug:
         return _empty_result(
             True, "AW_WORKSPACE is unset — refusing to run with a defaulted workspace_slug (§6)",
@@ -1047,10 +1054,15 @@ async def run_tick(
             True, "another fs-sync tick is already in progress — wait for it to finish",
         )
     try:
-        return await _run_tick_locked(
+        if callable(valve_latched):
+            valve_latched = await valve_latched()
+        result = await _run_tick_locked(
             db, max_uploads, workspace_slug, quiet_rules,
             delete_policy=delete_policy, valve_latched=valve_latched,
         )
+        if on_valve_trip is not None and result.get("valve_tripped"):
+            await on_valve_trip(result)
+        return result
     finally:
         lease.release(LEASE_NAME)
 
