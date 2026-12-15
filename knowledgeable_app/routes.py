@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+import re
 import time
 import uuid
 
@@ -106,10 +107,17 @@ FS_SYNC_VALVE_KV_TTL = 60 * 60 * 24 * 365 * 100  # ~100 years — see note above
 
 #: wait:false ticks — the record a poller reads, keyed by the caller's
 #: request_id. Short TTL: it only has to outlive the CLI's own deadline.
-FS_SYNC_TICK_KV_PREFIX = "fs_sync_tick:"
+FS_SYNC_TICK_KV_PREFIX = "fs_sync_tick_"  # ctx.state.kv names forbid ":"
 FS_SYNC_TICK_KV_TTL = 60 * 60
 #: Live background tick tasks (strong refs: an un-referenced task can be GC'd).
-_tick_tasks: dict[str, "asyncio.Task"] = {}
+_tick_tasks: dict[str, object] = {}
+#: Terminal records kept in-process too (bounded): the shared KV swallows
+#: write failures, and a lost result must not make the CLI replay the tick.
+_tick_results: dict[str, dict] = {}
+FS_SYNC_TICK_RESULTS_KEPT = 32
+#: One background tick at a time across workers (flock-backed lease).
+FS_SYNC_TICK_LEASE = "fs_sync_tick_job"
+_TICK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,100}$")
 
 
 def _caller_actor(request: Request) -> str:
@@ -434,19 +442,33 @@ def build_routes(ctx) -> FastAPI:
             )
         return result
 
+    def _overlap_record(tick_id: str) -> dict:
+        return {"tick_id": tick_id, "status": "done", "attached": False, "result": {
+            "blocked": True, "created": 0, "updated": 0, "unchanged": 0,
+            "deleted_marked": 0, "delete_marks_failed": 0, "failed": 0,
+            "reason": "another fs-sync tick is already in progress"}}
+
     async def _run_tick_job(tick_id: str, max_uploads, started: float) -> None:
         record = {"tick_id": tick_id, "status": "running", "started_at": started}
         try:
+            await ctx.state.kv.put(FS_SYNC_TICK_KV_PREFIX + tick_id, record, ttl=FS_SYNC_TICK_KV_TTL)
             result = await _execute_fs_sync_tick(max_uploads)
-            record.update(status="done", result=result)
+            record = {**record, "status": "done", "result": result}
         except Exception as exc:  # noqa: BLE001 — recorded, never lost with the task
             logging.getLogger(__name__).exception("fs-sync background tick %s failed", tick_id)
-            record.update(status="error", error=f"{type(exc).__name__}: {exc}")
+            record = {**record, "status": "error", "error": f"{type(exc).__name__}: {exc}"}
         record["finished_at"] = time.time()
+        # The terminal result is kept in-process first: ctx.state.kv swallows
+        # Redis write failures, and a lost result would make the CLI replay a
+        # tick that already ran. Shared KV serves the other workers.
+        _tick_results[tick_id] = record
+        while len(_tick_results) > FS_SYNC_TICK_RESULTS_KEPT:
+            _tick_results.pop(next(iter(_tick_results)))
         try:
             await ctx.state.kv.put(FS_SYNC_TICK_KV_PREFIX + tick_id, record, ttl=FS_SYNC_TICK_KV_TTL)
         finally:
             _tick_tasks.pop(tick_id, None)
+            ctx.state.lease.release(FS_SYNC_TICK_LEASE)
 
     @app.post("/fs-sync/run", dependencies=[Depends(_require_identity)])
     async def fs_sync_run(data: dict = Body(default={})) -> dict:
@@ -456,23 +478,46 @@ def build_routes(ctx) -> FastAPI:
         # wait:false — start (or attach to) a background tick keyed by the
         # caller's request_id, so a retried POST never starts a second tick.
         tick_id = str(data.get("request_id") or uuid.uuid4().hex)
+        if not _TICK_ID_RE.match(tick_id):
+            raise HTTPException(status_code=400, detail="request_id must match [a-z0-9][a-z0-9_.-]{0,100}")
+        key = FS_SYNC_TICK_KV_PREFIX + tick_id
+        # Everything up to the registration below is synchronous: no await
+        # between "is it running here?" and "now it is", so concurrent
+        # retries on this worker cannot both start a job.
+        if tick_id in _tick_results:
+            return {**_tick_results[tick_id], "attached": True}
         if tick_id in _tick_tasks:
             return {"tick_id": tick_id, "status": "running", "attached": True}
-        existing = await ctx.state.kv.get(FS_SYNC_TICK_KV_PREFIX + tick_id)
-        if existing:
+        if _tick_tasks or not ctx.state.lease.claim(FS_SYNC_TICK_LEASE):
+            # One background tick at a time across workers. A retry of the
+            # tick another worker is running finds its shared record.
+            existing = await ctx.state.kv.get(key)
+            return {**existing, "attached": True} if existing else _overlap_record(tick_id)
+        _tick_tasks[tick_id] = True  # reserve before the first await
+        existing = await ctx.state.kv.get(key)
+        if existing and existing.get("status") in ("done", "error"):
+            _tick_tasks.pop(tick_id, None)
+            ctx.state.lease.release(FS_SYNC_TICK_LEASE)
             return {**existing, "attached": True}
+        # no record, or a "running" one whose worker died (we hold the lease)
         started = time.time()
         _tick_tasks[tick_id] = asyncio.create_task(_run_tick_job(tick_id, max_uploads, started))
         return {"tick_id": tick_id, "status": "running", "attached": False}
 
     @app.get("/fs-sync/tick/{tick_id}", dependencies=[Depends(_require_identity)])
     async def fs_sync_tick_status(tick_id: str) -> dict:
-        record = await ctx.state.kv.get(FS_SYNC_TICK_KV_PREFIX + tick_id)
-        if record:
-            return record
+        if tick_id in _tick_results:
+            return _tick_results[tick_id]
         if tick_id in _tick_tasks:
             return {"tick_id": tick_id, "status": "running"}
-        raise HTTPException(status_code=404, detail="unknown tick_id")
+        if not _TICK_ID_RE.match(tick_id):
+            raise HTTPException(status_code=404, detail="unknown tick_id")
+        record = await ctx.state.kv.get(FS_SYNC_TICK_KV_PREFIX + tick_id)
+        if not record:
+            raise HTTPException(status_code=404, detail="unknown tick_id")
+        if record.get("status") == "running" and not ctx.state.lease.is_held(FS_SYNC_TICK_LEASE):
+            return {"tick_id": tick_id, "status": "abandoned"}  # its worker died
+        return record
 
     @app.post("/fs-sync/valve/clear", dependencies=[Depends(_require_identity)])
     async def fs_sync_valve_clear(request: Request) -> dict:

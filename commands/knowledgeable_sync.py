@@ -68,6 +68,10 @@ class _Retry(Exception):
     """This attempt hit a transport failure or lost its tick record."""
 
 
+class _Indeterminate(Exception):
+    """The tick may or may not have run — never retried automatically."""
+
+
 def _exhausted(attempts: int, started: float, cause: str) -> int:
     print(
         f"fs-sync tick unreachable: attempts={attempts} "
@@ -103,7 +107,11 @@ def _attempt(payload: dict, local_client, started: float):
         except Exception as exc:  # noqa: BLE001
             raise _Retry(local_client.describe_error(exc)) from None
         if status == 404:
-            raise _Retry("tick record lost (server restarted?)")
+            # Outcome unknown: re-POSTing could replay a tick that already
+            # ran, so stop here instead of retrying.
+            raise _Indeterminate("tick record lost (server restarted?); outcome unknown, not replayed")
+        if isinstance(body, dict) and body.get("status") == "abandoned":
+            raise _Retry("the worker running the tick died")
         if status != 200 or not isinstance(body, dict):
             return status, body
 
@@ -115,6 +123,8 @@ def _run_tick(payload: dict, local_client) -> int:
     for attempt in range(1, _ATTEMPTS + 1):
         try:
             status, body = _attempt(payload, local_client, started)
+        except _Indeterminate as exc:
+            return _exhausted(attempt, started, str(exc))
         except _Retry as exc:
             cause = str(exc)
             if attempt == _ATTEMPTS or _now() - started > _DEADLINE_S:
