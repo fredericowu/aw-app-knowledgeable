@@ -379,16 +379,20 @@ async def get_sync_paths(
 
 
 async def get_document_changes(
-    *, since: str | None = None, limit: int = 200
+    *, since: str | None = None, limit: int = 200, bucket: str | None = None
 ) -> tuple[dict | None, str | None]:
     """GET /api/documents/changes (docs/design/aw-knowledgeable-fs-sync.md
     §3.3 step 2) — the downsync's poll feed. `since` is the opaque cursor a
     prior call's `cursor` field returned; omitted on the very first poll.
     Response is ``{changes: [{id, source_path, rev, content_hash,
-    sync_status, updated_at}], cursor}``."""
+    sync_status, updated_at}], cursor}``. `bucket` is sent explicitly: the
+    route is `require_bucket_read`, which 400s "bucket is required" once the
+    tenant can read more than one bucket."""
     params: dict = {"limit": limit}
     if since:
         params["since"] = since
+    if bucket:
+        params["bucket"] = bucket
     return await _get("/api/documents/changes", params)
 
 
@@ -435,7 +439,9 @@ async def restore_document(node_id: str, *, bucket: str) -> tuple[dict | None, s
     return await _post_json(f"/api/documents/{node_id}/restore", {}, params={"bucket": bucket})
 
 
-async def get_document_content(external_id: str) -> tuple[bytes | None, str | None]:
+async def get_document_content(
+    external_id: str, *, bucket: str | None = None
+) -> tuple[bytes | None, str | None]:
     """GET /api/documents/{id}/content — the downsync's byte-fetch. The
     `changes` feed above carries only metadata (no file bytes), so writing
     a pulled `authored/` file needs this second call. Returns raw bytes,
@@ -444,7 +450,8 @@ async def get_document_content(external_id: str) -> tuple[bytes | None, str | No
     async with httpx.AsyncClient(timeout=45) as http_client:
         try:
             resp = await http_client.get(
-                f"{base_url()}/api/documents/{external_id}/content", headers=_headers()
+                f"{base_url()}/api/documents/{external_id}/content",
+                params={"bucket": bucket} if bucket else None, headers=_headers(),
             )
         except httpx.HTTPError as exc:
             return None, f"could not reach aw-knowledgeable at {base_url()}: {exc}"

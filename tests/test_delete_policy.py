@@ -113,7 +113,7 @@ def _no_adoptable_paths(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _no_pending_changes(monkeypatch):
-    async def fake_get_document_changes(since=None, limit=200):
+    async def fake_get_document_changes(since=None, limit=200, bucket=None):
         return {"changes": [], "cursor": since}, None
 
     monkeypatch.setattr(client, "get_document_changes", fake_get_document_changes)

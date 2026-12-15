@@ -200,7 +200,7 @@ def graph(monkeypatch) -> _FakeGraph:
     async def fake_get_sync_paths(workspace_slug, after=None, limit=500, bucket=None):
         return {"paths": [], "cursor": None}, None
 
-    async def fake_get_document_changes(since=None, limit=200):
+    async def fake_get_document_changes(since=None, limit=200, bucket=None):
         return {"changes": [], "cursor": since}, None
 
     monkeypatch.setattr(client, "put_document_by_path", fake_put_document_by_path)

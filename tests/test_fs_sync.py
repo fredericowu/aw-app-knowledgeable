@@ -26,6 +26,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from knowledgeable_app import bulk_ingest, fs_sync  # noqa: E402
 from knowledgeable_app.mcp import client  # noqa: E402
 
+_REAL_GET_CHANGES = client.get_document_changes
+_REAL_GET_CONTENT = client.get_document_content
+
 
 def _run(coro):
     return asyncio.get_event_loop_policy().new_event_loop().run_until_complete(coro)
@@ -114,10 +117,18 @@ def _no_pending_changes(monkeypatch):
     feed. The tests that exercise the pull pass itself override this
     explicitly."""
 
-    async def fake_get_document_changes(since=None, limit=200):
+    async def fake_get_document_changes(since=None, limit=200, bucket=None):
         return {"changes": [], "cursor": since}, None
 
     monkeypatch.setattr(client, "get_document_changes", fake_get_document_changes)
+
+
+@pytest.fixture(autouse=True)
+def _authored_pull_gate_on(monkeypatch):
+    """The first-run gate defaults OFF in production; the pre-existing pull
+    tests exercise the write path, so they run with it on. The gate's own
+    tests `delenv` it."""
+    monkeypatch.setenv(fs_sync.AUTHORED_PULL_ENV, "1")
 
 
 @pytest.fixture()
@@ -969,7 +980,7 @@ def test_pull_writes_the_journal_row_before_the_file_the_echo_loop_breaker(
     remote_content = b"pulled from the server"
     remote_hash = hashlib.sha256(remote_content).hexdigest()
 
-    async def fake_changes(since=None, limit=200):
+    async def fake_changes(since=None, limit=200, bucket=None):
         return {
             "changes": [{
                 "external_id": "doc-99", "source_path": "authored/note.md",
@@ -979,7 +990,7 @@ def test_pull_writes_the_journal_row_before_the_file_the_echo_loop_breaker(
             "cursor": "cursor-1",
         }, None
 
-    async def fake_content(external_id):
+    async def fake_content(external_id, bucket=None):
         assert external_id == "doc-99"
         return remote_content, None
 
@@ -1031,7 +1042,7 @@ def test_pull_updates_remote_rev_only_outside_authored_never_touches_disk(
         last_synced_hash=hashlib.sha256(b"keep me").hexdigest(),
     )
 
-    async def fake_changes(since=None, limit=200):
+    async def fake_changes(since=None, limit=200, bucket=None):
         return {
             "changes": [{
                 "external_id": "doc-1", "source_path": "notion/keep.md",
@@ -1043,7 +1054,7 @@ def test_pull_updates_remote_rev_only_outside_authored_never_touches_disk(
 
     content_calls = []
 
-    async def fake_content(external_id):
+    async def fake_content(external_id, bucket=None):
         content_calls.append(external_id)
         return b"must never be fetched for a non-authored path", None
 
@@ -1082,7 +1093,7 @@ def test_pull_conflict_remote_wins_on_newer_mtime_overwrites_the_local_edit(
     remote_content = b"the newer remote edit"
     remote_hash = hashlib.sha256(remote_content).hexdigest()
 
-    async def fake_changes(since=None, limit=200):
+    async def fake_changes(since=None, limit=200, bucket=None):
         return {
             "changes": [{
                 "external_id": "doc-42", "source_path": "authored/note.md",
@@ -1092,7 +1103,7 @@ def test_pull_conflict_remote_wins_on_newer_mtime_overwrites_the_local_edit(
             "cursor": "cursor-1",
         }, None
 
-    async def fake_content(external_id):
+    async def fake_content(external_id, bucket=None):
         return remote_content, None
 
     monkeypatch.setattr(client, "get_document_changes", fake_changes)
@@ -1132,7 +1143,7 @@ def test_pull_conflict_filesystem_wins_leaves_the_file_and_defers_the_loss_to_th
 
     old_remote_iso = _iso(time.time() - 1000)  # remote change is far OLDER
 
-    async def fake_changes(since=None, limit=200):
+    async def fake_changes(since=None, limit=200, bucket=None):
         return {
             "changes": [{
                 "external_id": "doc-42", "source_path": "authored/note.md",
@@ -1144,7 +1155,7 @@ def test_pull_conflict_filesystem_wins_leaves_the_file_and_defers_the_loss_to_th
 
     content_calls = []
 
-    async def fake_content(external_id):
+    async def fake_content(external_id, bucket=None):
         content_calls.append(external_id)
         return b"should never be written to disk", None
 
@@ -1186,7 +1197,7 @@ def test_pull_conflict_tie_within_skew_epsilon_goes_to_filesystem(
     remote_time = local_time + 3.0  # nominally newer, but inside ±CONFLICT_SKEW_SECONDS
     assert remote_time - local_time < fs_sync.CONFLICT_SKEW_SECONDS
 
-    async def fake_changes(since=None, limit=200):
+    async def fake_changes(since=None, limit=200, bucket=None):
         return {
             "changes": [{
                 "external_id": "doc-42", "source_path": "authored/note.md",
@@ -1198,7 +1209,7 @@ def test_pull_conflict_tie_within_skew_epsilon_goes_to_filesystem(
 
     content_calls = []
 
-    async def fake_content(external_id):
+    async def fake_content(external_id, bucket=None):
         content_calls.append(external_id)
         return b"should never be written to disk", None
 
@@ -1243,7 +1254,7 @@ def test_pull_conflict_at_exact_skew_boundary_goes_to_filesystem(
 
     remote_time = local_time + fs_sync.CONFLICT_SKEW_SECONDS  # exactly on the boundary
 
-    async def fake_changes(since=None, limit=200):
+    async def fake_changes(since=None, limit=200, bucket=None):
         return {
             "changes": [{
                 "external_id": "doc-42", "source_path": "authored/note.md",
@@ -1255,7 +1266,7 @@ def test_pull_conflict_at_exact_skew_boundary_goes_to_filesystem(
 
     content_calls = []
 
-    async def fake_content(external_id):
+    async def fake_content(external_id, bucket=None):
         content_calls.append(external_id)
         return b"should never be written to disk", None
 
@@ -1295,7 +1306,7 @@ def test_pull_conflict_just_outside_skew_epsilon_remote_wins(
     remote_hash = hashlib.sha256(remote_content).hexdigest()
     remote_time = local_time + fs_sync.CONFLICT_SKEW_SECONDS + 0.5
 
-    async def fake_changes(since=None, limit=200):
+    async def fake_changes(since=None, limit=200, bucket=None):
         return {
             "changes": [{
                 "external_id": "doc-42", "source_path": "authored/note.md",
@@ -1305,7 +1316,7 @@ def test_pull_conflict_just_outside_skew_epsilon_remote_wins(
             "cursor": "cursor-1",
         }, None
 
-    async def fake_content(external_id):
+    async def fake_content(external_id, bucket=None):
         return remote_content, None
 
     monkeypatch.setattr(client, "get_document_changes", fake_changes)
@@ -1372,7 +1383,7 @@ def test_filesystem_wins_conflict_then_upload_sends_the_stale_base_hash_that_rec
     remote_hash = "the-losing-remote-hash"
     old_remote_iso = _iso(time.time() - 1000)  # far older — filesystem wins the pull conflict
 
-    async def fake_changes(since=None, limit=200):
+    async def fake_changes(since=None, limit=200, bucket=None):
         return {
             "changes": [{
                 "external_id": "doc-42", "source_path": "authored/note.md",
@@ -1384,7 +1395,7 @@ def test_filesystem_wins_conflict_then_upload_sends_the_stale_base_hash_that_rec
 
     content_calls = []
 
-    async def fake_content(external_id):
+    async def fake_content(external_id, bucket=None):
         content_calls.append(external_id)
         return b"should never be fetched", None
 
@@ -1442,7 +1453,7 @@ def test_remote_wins_conflict_never_uploads_the_discarded_local_edit(
     remote_content = b"the newer remote edit that wins"
     remote_hash = hashlib.sha256(remote_content).hexdigest()
 
-    async def fake_changes(since=None, limit=200):
+    async def fake_changes(since=None, limit=200, bucket=None):
         return {
             "changes": [{
                 "external_id": "doc-42", "source_path": "authored/note.md",
@@ -1452,7 +1463,7 @@ def test_remote_wins_conflict_never_uploads_the_discarded_local_edit(
             "cursor": "cursor-1",
         }, None
 
-    async def fake_content(external_id):
+    async def fake_content(external_id, bucket=None):
         return remote_content, None
 
     put_calls = []
@@ -1487,7 +1498,7 @@ def test_decline_restore_arriving_on_the_feed_clears_the_stale_journal_mark(
     _write(bulk_ingest.kb_root(), "notion/keep.md", "keep me")
     _seed_uploaded(db, "notion/declined.md", external_id="doc-7", missing_scans=2, pending_delete=1)
 
-    async def fake_changes(since=None, limit=200):
+    async def fake_changes(since=None, limit=200, bucket=None):
         return {
             "changes": [{
                 "external_id": "doc-7", "source_path": "notion/declined.md",
@@ -1531,7 +1542,7 @@ def test_pull_pass_persists_its_cursor_across_ticks(_workspace_home, db, lease, 
     since_values = []
     calls = {"n": 0}
 
-    async def fake_changes(since=None, limit=200):
+    async def fake_changes(since=None, limit=200, bucket=None):
         since_values.append(since)
         calls["n"] += 1
         if calls["n"] == 1:
@@ -1577,7 +1588,7 @@ def test_restore_suppression_holds_across_further_ticks_while_the_file_stays_mis
     _write(bulk_ingest.kb_root(), "notion/keep.md", "keep me")
     _seed_uploaded(db, "notion/declined.md", external_id="doc-7", missing_scans=2, pending_delete=1)
 
-    async def fake_changes(since=None, limit=200):
+    async def fake_changes(since=None, limit=200, bucket=None):
         return {
             "changes": [{
                 "external_id": "doc-7", "source_path": "notion/declined.md",
@@ -1607,7 +1618,7 @@ def test_restore_suppression_holds_across_further_ticks_while_the_file_stays_mis
     # missing from disk both times.
     monkeypatch.setattr(
         client, "get_document_changes",
-        lambda since=None, limit=200: _async({"changes": [], "cursor": since}, None),
+        lambda since=None, limit=200, bucket=None: _async({"changes": [], "cursor": since}, None),
     )
 
     _run(fs_sync.run_tick(db, lease, workspace_slug="aw"))
@@ -2388,7 +2399,7 @@ def test_downsync_write_clears_a_pending_upload_hold(_workspace_home, db, lease,
     remote_content = b"the newer remote edit that wins"
     remote_hash = hashlib.sha256(remote_content).hexdigest()
 
-    async def fake_changes(since=None, limit=200):
+    async def fake_changes(since=None, limit=200, bucket=None):
         return {
             "changes": [{
                 "external_id": "doc-42", "source_path": "authored/note.md",
@@ -2398,7 +2409,7 @@ def test_downsync_write_clears_a_pending_upload_hold(_workspace_home, db, lease,
             "cursor": "cursor-1",
         }, None
 
-    async def fake_content(external_id):
+    async def fake_content(external_id, bucket=None):
         return remote_content, None
 
     monkeypatch.setattr(client, "get_document_changes", fake_changes)
@@ -2523,3 +2534,122 @@ def test_bulk_ingest_scan_stomping_scanned_at_does_not_reset_the_quiet_window(
 
     assert result["blocked"] is False
     assert result["created"] == 1  # the quiet window elapsed despite the stomp
+
+
+def _authored_change(path, ext="doc-1", since=None):
+    if since:
+        return {"changes": [], "cursor": since}, None
+    return {
+        "changes": [{
+            "external_id": ext, "source_path": path, "rev": 1,
+            "content_hash": "x", "sync_status": None, "updated_at": _iso(time.time()),
+        }],
+        "cursor": "cursor-1",
+    }, None
+
+
+def test_client_pull_calls_send_bucket_param(monkeypatch):
+    """The real request params carry bucket=main — the fake-client fixtures
+    above never saw the missing param the server 400s on."""
+    seen = []
+
+    class _Resp:
+        status_code = 200
+        content = b"x"
+
+        def json(self):
+            return {"changes": [], "cursor": None}
+
+    class _Http:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def get(self, url, params=None, headers=None):
+            seen.append((url, params))
+            return _Resp()
+
+    monkeypatch.setattr(client.httpx, "AsyncClient", _Http)
+    _run(_REAL_GET_CHANGES(limit=5, bucket=bulk_ingest.BUCKET))
+    _run(_REAL_GET_CONTENT("doc-1", bucket=bulk_ingest.BUCKET))
+    assert seen[0][0].endswith("/api/documents/changes")
+    assert seen[0][1]["bucket"] == "main"
+    assert seen[1][0].endswith("/api/documents/doc-1/content")
+    assert seen[1][1] == {"bucket": "main"}
+
+
+def test_pull_pass_passes_main_bucket_to_client(_workspace_home, db, lease, monkeypatch):
+    got = {}
+    _write(bulk_ingest.kb_root(), "notion/keep.md", "keep me")
+
+    async def fake_changes(since=None, limit=200, bucket=None):
+        got["changes"] = bucket
+        return _authored_change("authored/a.md", since=since)
+
+    async def fake_content(external_id, bucket=None):
+        got["content"] = bucket
+        return b"hi", None
+
+    monkeypatch.setattr(client, "get_document_changes", fake_changes)
+    monkeypatch.setattr(client, "get_document_content", fake_content)
+    _run(fs_sync.run_tick(db, lease, workspace_slug="aw"))
+    assert got == {"changes": "main", "content": "main"}
+
+
+@pytest.mark.parametrize("bad", ["authored/../escape.md", "authored/a/../../../x"])
+def test_pull_rejects_paths_escaping_root(_workspace_home, db, lease, monkeypatch, bad):
+    root = bulk_ingest.kb_root()
+    _write(root, "notion/keep.md", "keep me")
+    fetched = []
+
+    async def fake_changes(since=None, limit=200, bucket=None):
+        return _authored_change(bad if bad.startswith("authored/") else "authored/" + bad, since=since)
+
+    async def fake_content(external_id, bucket=None):
+        fetched.append(external_id)
+        return b"pwned", None
+
+    monkeypatch.setattr(client, "get_document_changes", fake_changes)
+    monkeypatch.setattr(client, "get_document_content", fake_content)
+    result = _run(fs_sync.run_tick(db, lease, workspace_slug="aw"))
+    assert result["authored_written"] == 0
+    assert result["authored_rejected"] == 1
+    assert fetched == []
+    assert not (root.parent / "escape.md").exists()
+
+
+def test_contained_path_helper(tmp_path):
+    assert fs_sync._contained_path(tmp_path, "authored/ok.md") == tmp_path / "authored/ok.md"
+    assert fs_sync._contained_path(tmp_path, "/abs.md") is None
+    assert fs_sync._contained_path(tmp_path, "authored/../../x") is None
+
+
+def test_first_run_gate_default_is_log_only(_workspace_home, db, lease, monkeypatch, caplog):
+    monkeypatch.delenv(fs_sync.AUTHORED_PULL_ENV, raising=False)
+    root = bulk_ingest.kb_root()
+    _write(root, "notion/keep.md", "keep me")
+    fetched = []
+
+    async def fake_changes(since=None, limit=200, bucket=None):
+        return _authored_change("authored/new.md", since=since)
+
+    async def fake_content(external_id, bucket=None):
+        fetched.append(external_id)
+        return b"remote", None
+
+    monkeypatch.setattr(client, "get_document_changes", fake_changes)
+    monkeypatch.setattr(client, "get_document_content", fake_content)
+    with caplog.at_level("INFO", logger=fs_sync.log.name):
+        result = _run(fs_sync.run_tick(db, lease, workspace_slug="aw"))
+    assert result["authored_written"] == 0
+    assert result["authored_would_write"] == 1
+    assert fetched == []
+    assert not (root / "authored/new.md").exists()
+    assert "would write 1 authored/" in caplog.text
+    # cursor NOT advanced past the skipped change, so enabling later still sees it
+    assert _run(fs_sync.run_in_threadpool(fs_sync._get_state, db, fs_sync.DOWNSYNC_CURSOR_KEY)) is None

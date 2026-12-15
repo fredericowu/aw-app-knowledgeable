@@ -33,6 +33,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import time
 from datetime import datetime
@@ -115,6 +116,29 @@ CATCHUP_FLAG = "mark_delete_by_path_catchup_v1"
 #: remote_rev is always a no-op).
 STATE_TABLE = "app__knowledgeable__fs_sync_state"
 DOWNSYNC_CURSOR_KEY = "downsync_cursor"
+
+# Owner opt-in for the pull pass WRITING `authored/` files to disk. Default
+# off (log-only): the first successful pull pages the whole feed and would
+# otherwise create/overwrite every server-side authored/ document locally.
+AUTHORED_PULL_ENV = "KNOWLEDGEABLE_FS_SYNC_AUTHORED_PULL_WRITE"
+
+
+def _authored_pull_enabled() -> bool:
+    return (os.environ.get(AUTHORED_PULL_ENV) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _contained_path(root: Path, relpath: str) -> Path | None:
+    """`root / relpath`, or None if it is absolute, has a `..` segment, or
+    resolves outside `root` (a hostile or malformed server `source_path`)."""
+    rel = Path(relpath)
+    if rel.is_absolute() or ".." in rel.parts or relpath.startswith(("/", "\\")):
+        return None
+    full = root / rel
+    try:
+        full.resolve().relative_to(root.resolve())
+    except ValueError:
+        return None
+    return full
 
 #: §3.3 step 1 — never mark a path missing on the scan that first notices
 #: it gone; only on the SECOND consecutive miss. A half-written
@@ -614,9 +638,14 @@ async def _run_pull_pass(
     await run_in_threadpool(_ensure_state_table, db)
     cursor = await run_in_threadpool(_get_state, db, DOWNSYNC_CURSOR_KEY)
     pulled = authored_written = remote_rev_only = restored = conflicts_local_won = 0
+    authored_would_write = authored_rejected = 0
+    write_enabled = _authored_pull_enabled()
+    cursor_held = False  # gate off + an authored change seen: stop persisting the cursor
 
     while True:
-        data, err = await client.get_document_changes(since=cursor, limit=CHANGES_PAGE_LIMIT)
+        data, err = await client.get_document_changes(
+            since=cursor, limit=CHANGES_PAGE_LIMIT, bucket=bulk_ingest.BUCKET,
+        )
         if err:
             log.warning("fs_sync: pull pass GET /changes failed: %s", err)
             break
@@ -670,7 +699,18 @@ async def _run_pull_pass(
 
             # authored/ — §3.3 step 3's conflict rule.
             base_hash = (row or {}).get("last_synced_hash")
-            full_path = root / relpath
+            full_path = _contained_path(root, relpath)
+            if full_path is None:
+                log.warning("fs_sync: pull pass rejected unsafe authored path %r", relpath)
+                authored_rejected += 1
+                continue
+            if not write_enabled:
+                # Log-only gate: no disk write, no journal change, and the
+                # cursor stops advancing so enabling the flag later still
+                # sees these changes.
+                authored_would_write += 1
+                cursor_held = True
+                continue
             local_hash = None
             if full_path.is_file():
                 try:
@@ -702,7 +742,9 @@ async def _run_pull_pass(
                 conflicts_local_won += 1
                 continue
 
-            content, content_err = await client.get_document_content(change["external_id"])
+            content, content_err = await client.get_document_content(
+                change["external_id"], bucket=bulk_ingest.BUCKET,
+            )
             if content_err or content is None:
                 log.warning(
                     "fs_sync: pull pass could not fetch content for %s: %s", relpath, content_err,
@@ -772,9 +814,19 @@ async def _run_pull_pass(
         if not new_cursor or new_cursor == cursor:
             break
         cursor = new_cursor
-        await run_in_threadpool(_set_state, db, DOWNSYNC_CURSOR_KEY, cursor)
+        if not cursor_held:
+            await run_in_threadpool(_set_state, db, DOWNSYNC_CURSOR_KEY, cursor)
+
+    if authored_would_write:
+        log.info(
+            "fs_sync: pull pass gate OFF (%s unset): would write %d authored/ file(s); "
+            "none written. Set %s=1 to enable.",
+            AUTHORED_PULL_ENV, authored_would_write, AUTHORED_PULL_ENV,
+        )
 
     return {
+        "authored_would_write": authored_would_write,
+        "authored_rejected": authored_rejected,
         "pulled": pulled,
         "authored_written": authored_written,
         "remote_rev_only": remote_rev_only,
@@ -1393,6 +1445,8 @@ async def _run_tick_locked(
         "pending_restored": pending_restored,
         "pulled": pull_result["pulled"],
         "authored_written": pull_result["authored_written"],
+        "authored_would_write": pull_result["authored_would_write"],
+        "authored_rejected": pull_result["authored_rejected"],
         "remote_rev_only": pull_result["remote_rev_only"],
         "restored": pull_result["restored"],
         "conflicts_local_won": pull_result["conflicts_local_won"],
