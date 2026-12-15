@@ -116,6 +116,11 @@ CATCHUP_FLAG = "mark_delete_by_path_catchup_v1"
 #: remote_rev is always a no-op).
 STATE_TABLE = "app__knowledgeable__fs_sync_state"
 DOWNSYNC_CURSOR_KEY = "downsync_cursor"
+#: Gate-off replay checkpoint: the feed cursor in force when the first
+#: `authored/` change was deferred (`_FROM_START` = feed beginning). The
+#: forward cursor keeps advancing; enabling writes replays from here once.
+DOWNSYNC_REPLAY_KEY = "downsync_replay_from"
+_FROM_START = "__start__"
 
 # Owner opt-in for the pull pass WRITING `authored/` files to disk. Default
 # off (log-only): the first successful pull pages the whole feed and would
@@ -129,14 +134,19 @@ def _authored_pull_enabled() -> bool:
 
 def _contained_path(root: Path, relpath: str) -> Path | None:
     """`root / relpath`, or None if it is absolute, has a `..` segment, or
-    resolves outside `root` (a hostile or malformed server `source_path`)."""
+    resolves (following symlinks) outside `<root>/authored` — the only
+    subtree downsync may write — including a symlinked `authored/` itself
+    or an unresolvable (looping) path."""
     rel = Path(relpath)
     if rel.is_absolute() or ".." in rel.parts or relpath.startswith(("/", "\\")):
         return None
     full = root / rel
     try:
-        full.resolve().relative_to(root.resolve())
-    except ValueError:
+        authored_dir = root.resolve() / AUTHORED_PREFIX.rstrip("/")
+        if (root / AUTHORED_PREFIX.rstrip("/")).resolve() != authored_dir:
+            return None
+        full.resolve().relative_to(authored_dir)
+    except (ValueError, OSError, RuntimeError):
         return None
     return full
 
@@ -640,7 +650,10 @@ async def _run_pull_pass(
     pulled = authored_written = remote_rev_only = restored = conflicts_local_won = 0
     authored_would_write = authored_rejected = 0
     write_enabled = _authored_pull_enabled()
-    cursor_held = False  # gate off + an authored change seen: stop persisting the cursor
+    feed_failed = False
+    replay = await run_in_threadpool(_get_state, db, DOWNSYNC_REPLAY_KEY)
+    if write_enabled and replay:
+        cursor = None if replay == _FROM_START else replay
 
     while True:
         data, err = await client.get_document_changes(
@@ -648,6 +661,7 @@ async def _run_pull_pass(
         )
         if err:
             log.warning("fs_sync: pull pass GET /changes failed: %s", err)
+            feed_failed = True
             break
         changes = (data or {}).get("changes") or []
         new_cursor = (data or {}).get("cursor")
@@ -705,11 +719,14 @@ async def _run_pull_pass(
                 authored_rejected += 1
                 continue
             if not write_enabled:
-                # Log-only gate: no disk write, no journal change, and the
-                # cursor stops advancing so enabling the flag later still
-                # sees these changes.
+                # Log-only gate: no disk write, no journal change. The first
+                # deferral records a replay checkpoint so enabling the flag
+                # later still sees these changes, while the forward cursor
+                # keeps advancing (no per-tick re-paging of the feed).
                 authored_would_write += 1
-                cursor_held = True
+                if not replay:
+                    replay = cursor or _FROM_START
+                    await run_in_threadpool(_set_state, db, DOWNSYNC_REPLAY_KEY, replay)
                 continue
             local_hash = None
             if full_path.is_file():
@@ -814,8 +831,10 @@ async def _run_pull_pass(
         if not new_cursor or new_cursor == cursor:
             break
         cursor = new_cursor
-        if not cursor_held:
-            await run_in_threadpool(_set_state, db, DOWNSYNC_CURSOR_KEY, cursor)
+        await run_in_threadpool(_set_state, db, DOWNSYNC_CURSOR_KEY, cursor)
+
+    if write_enabled and replay and not feed_failed:
+        await run_in_threadpool(_set_state, db, DOWNSYNC_REPLAY_KEY, "")
 
     if authored_would_write:
         log.info(
@@ -1508,6 +1527,11 @@ async def _mark_missing_as_deleted(
         if relpath in found:
             continue
         if not row["external_id"] and row["origin"] != ORIGIN_ADOPTED:
+            continue
+        if relpath.startswith(AUTHORED_PREFIX) and not _authored_pull_enabled():
+            # Downsync write gate OFF: a remote-only authored/ doc was
+            # adopted but deliberately never written, so its absence is
+            # not a local deletion. Pause authored/ miss-tracking.
             continue
         new_missing = row["missing_scans"] + 1
         if (

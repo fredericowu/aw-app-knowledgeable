@@ -2651,5 +2651,80 @@ def test_first_run_gate_default_is_log_only(_workspace_home, db, lease, monkeypa
     assert fetched == []
     assert not (root / "authored/new.md").exists()
     assert "would write 1 authored/" in caplog.text
-    # cursor NOT advanced past the skipped change, so enabling later still sees it
-    assert _run(fs_sync.run_in_threadpool(fs_sync._get_state, db, fs_sync.DOWNSYNC_CURSOR_KEY)) is None
+    # forward cursor advances; a replay checkpoint (feed start) is kept
+    get = lambda k: _run(fs_sync.run_in_threadpool(fs_sync._get_state, db, k))  # noqa: E731
+    assert get(fs_sync.DOWNSYNC_CURSOR_KEY) == "cursor-1"
+    assert get(fs_sync.DOWNSYNC_REPLAY_KEY) == fs_sync._FROM_START
+
+
+def test_gate_off_remote_only_authored_doc_is_never_marked_deleted(
+    _workspace_home, db, lease, monkeypatch
+):
+    monkeypatch.delenv(fs_sync.AUTHORED_PULL_ENV, raising=False)
+    root = bulk_ingest.kb_root()
+    for i in range(20):
+        _write(root, f"notion/k{i}.md", "keep")
+    marked = []
+
+    async def fake_changes(since=None, limit=200, bucket=None):
+        return _authored_change("authored/new.md", since=since)
+
+    async def fake_sync_paths(workspace_slug, after=None, limit=500, bucket=None):
+        return {"paths": [{"source_path": "authored/new.md", "claimant_count": 1}], "cursor": None}, None
+
+    async def fake_mark(source_path, workspace_slug, *, bucket=None, reason=None):
+        marked.append(source_path)
+        return {"marked": 1}, None
+
+    monkeypatch.setattr(client, "get_document_changes", fake_changes)
+    monkeypatch.setattr(client, "get_sync_paths", fake_sync_paths)
+    monkeypatch.setattr(client, "mark_delete_by_path", fake_mark)
+    for _ in range(4):
+        _run(fs_sync.run_tick(db, lease, workspace_slug="aw"))
+    assert marked == []
+
+
+def test_gate_enable_replays_deferred_changes_then_clears_checkpoint(
+    _workspace_home, db, lease, monkeypatch
+):
+    monkeypatch.delenv(fs_sync.AUTHORED_PULL_ENV, raising=False)
+    root = bulk_ingest.kb_root()
+    _write(root, "notion/keep.md", "keep me")
+    calls = []
+
+    async def fake_changes(since=None, limit=200, bucket=None):
+        calls.append(since)
+        return _authored_change("authored/new.md", since=since)
+
+    async def fake_content(external_id, bucket=None):
+        return b"remote", None
+
+    monkeypatch.setattr(client, "get_document_changes", fake_changes)
+    monkeypatch.setattr(client, "get_document_content", fake_content)
+    _run(fs_sync.run_tick(db, lease, workspace_slug="aw"))
+    calls.clear()
+    _run(fs_sync.run_tick(db, lease, workspace_slug="aw"))
+    assert calls == ["cursor-1"]  # forward cursor: no re-paging from the start
+    monkeypatch.setenv(fs_sync.AUTHORED_PULL_ENV, "1")
+    result = _run(fs_sync.run_tick(db, lease, workspace_slug="aw"))
+    assert result["authored_written"] == 1
+    assert (root / "authored/new.md").read_bytes() == b"remote"
+    get = lambda k: _run(fs_sync.run_in_threadpool(fs_sync._get_state, db, k))  # noqa: E731
+    assert not get(fs_sync.DOWNSYNC_REPLAY_KEY)
+
+
+def test_contained_path_rejects_symlink_escapes_and_loops(tmp_path):
+    (tmp_path / "authored").mkdir()
+    (tmp_path / "notion").mkdir()
+    (tmp_path / "authored/link").symlink_to(tmp_path / "notion")
+    (tmp_path / "authored/loop").symlink_to(tmp_path / "authored/loop")
+    assert fs_sync._contained_path(tmp_path, "authored/link/file.md") is None
+    assert fs_sync._contained_path(tmp_path, "authored/loop/file.md") is None
+    assert fs_sync._contained_path(tmp_path, "notion/x.md") is None
+    assert fs_sync._contained_path(tmp_path, "authored/ok/x.md") == tmp_path / "authored/ok/x.md"
+
+
+def test_contained_path_rejects_symlinked_authored_root(tmp_path):
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "authored").symlink_to(tmp_path / "elsewhere")
+    assert fs_sync._contained_path(tmp_path, "authored/x.md") is None
