@@ -18,7 +18,10 @@ Exit codes for `run`: 0 progressed or nothing to do, 1 the tick was
 blocked — the §6 workspace_slug refusal, another tick already in
 progress, or the §7 mass-delete valve tripped (check `status` for
 `valve_tripped` and verify the tree before clearing it or approving in
-the UI).
+the UI). Exit 75: the server could not be reached after 4 attempts
+(2/4/8 s backoff, 12 min deadline) — a transport failure, none of those
+three cases; the retried POST reuses one request_id so it never starts a
+second tick.
 
 `reconcile-orphans` (card `3fa5bf3b`) marks the duplicate documents no
 journal row references any more — the ones delete detection structurally
@@ -38,11 +41,105 @@ from __future__ import annotations
 
 import json
 import sys
+import time
+import uuid
 
 COMMAND = "knowledgeable-sync"
 DESCRIPTION = "fs-sync upsync engine (§3/§7) — run/status/report"
 
 _BASE = "/api/apps/knowledgeable/fs-sync"
+
+
+#: `run` is start + poll: the tick itself takes ~30 s and grows with the
+#: corpus, longer than the client's 30 s read timeout, so the POST only
+#: starts it (keyed by a request_id) and the CLI polls the tick record.
+EX_TRANSPORT = 75  # EX_TEMPFAIL: the workspace server could not be reached
+_ATTEMPTS = 4
+_BACKOFFS = (2, 4, 8)
+_DEADLINE_S = 12 * 60
+_START_TIMEOUT_S = 90.0  # an old server runs the whole tick inside this POST
+_POLL_TIMEOUT_S = 30.0
+_POLL_EVERY_S = 3.0
+_sleep = time.sleep
+_now = time.monotonic
+
+
+class _Retry(Exception):
+    """This attempt hit a transport failure or lost its tick record."""
+
+
+class _Indeterminate(Exception):
+    """The tick may or may not have run — never retried automatically."""
+
+
+def _exhausted(attempts: int, started: float, cause: str) -> int:
+    print(
+        f"fs-sync tick unreachable: attempts={attempts} "
+        f"elapsed={_now() - started:.0f}s cause={cause}",
+        file=sys.stderr,
+    )
+    return EX_TRANSPORT
+
+
+def _attempt(payload: dict, local_client, started: float):
+    """One start+poll pass. Returns (status, body) of the final result, or
+    raises _Retry. The same request_id on every attempt makes the server
+    attach to the running tick instead of starting a second one."""
+    try:
+        status, body = local_client.request("POST", f"{_BASE}/run", payload, timeout=_START_TIMEOUT_S)
+    except Exception as exc:  # noqa: BLE001 — httpx transport errors
+        raise _Retry(local_client.describe_error(exc)) from None
+    if status != 200 or not isinstance(body, dict) or "tick_id" not in body:
+        return status, body  # error, or an old server that ran the tick inline
+    tick_id = body["tick_id"]
+    while True:
+        if body.get("status") == "done":
+            return 200, body.get("result") or {}
+        if body.get("status") == "error":
+            return 500, {"error": body.get("error")}
+        if _now() - started > _DEADLINE_S:
+            raise _Retry("deadline exceeded while the tick was still running")
+        _sleep(_POLL_EVERY_S)
+        try:
+            status, body = local_client.request(
+                "GET", f"{_BASE}/tick/{tick_id}", timeout=_POLL_TIMEOUT_S
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise _Retry(local_client.describe_error(exc)) from None
+        if status == 404:
+            # Outcome unknown: re-POSTing could replay a tick that already
+            # ran, so stop here instead of retrying.
+            raise _Indeterminate("tick record lost (server restarted?); outcome unknown, not replayed")
+        if isinstance(body, dict) and body.get("status") == "abandoned":
+            raise _Retry("the worker running the tick died")
+        if status != 200 or not isinstance(body, dict):
+            return status, body
+
+
+def _run_tick(payload: dict, local_client) -> int:
+    payload = {**payload, "wait": False, "request_id": uuid.uuid4().hex}
+    started = _now()
+    cause = ""
+    for attempt in range(1, _ATTEMPTS + 1):
+        try:
+            status, body = _attempt(payload, local_client, started)
+        except _Indeterminate as exc:
+            return _exhausted(attempt, started, str(exc))
+        except _Retry as exc:
+            cause = str(exc)
+            if attempt == _ATTEMPTS or _now() - started > _DEADLINE_S:
+                return _exhausted(attempt, started, cause)
+            _sleep(_BACKOFFS[attempt - 1])
+            continue
+        if status != 200:
+            print(f"run failed: HTTP {status} {body}", file=sys.stderr)
+            return 1
+        print(json.dumps(body, indent=2))
+        if body.get("blocked"):
+            print(f"blocked: {body.get('reason')}", file=sys.stderr)
+            return 1
+        return 0
+    return _exhausted(_ATTEMPTS, started, cause)  # pragma: no cover
 
 
 def _usage() -> int:
@@ -64,15 +161,7 @@ def run(args: list[str] | None = None) -> int:
         if "--max-uploads" in rest:
             idx = rest.index("--max-uploads")
             payload["max_uploads"] = int(rest[idx + 1])
-        status, body = local_client.request("POST", f"{_BASE}/run", payload)
-        if status != 200:
-            print(f"run failed: HTTP {status} {body}", file=sys.stderr)
-            return 1
-        print(json.dumps(body, indent=2))
-        if body.get("blocked"):
-            print(f"blocked: {body.get('reason')}", file=sys.stderr)
-            return 1
-        return 0
+        return _run_tick(payload, local_client)
 
     if sub == "status":
         status, body = local_client.request("GET", f"{_BASE}/status")
