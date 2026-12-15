@@ -352,6 +352,48 @@ def test_failure_after_reservation_rolls_back_registry_and_lease(exc):
     assert shared == {}  # lease free again
 
 
+def test_lost_reservation_write_refuses_to_scan(monkeypatch):
+    """Both KV writes lost: no durable reservation, so no scan (and a retry on
+    another worker cannot run the same request_id twice)."""
+    calls = []
+
+    async def fake_run_tick(db, lease, **kw):
+        calls.append(1)
+        return {"blocked": False}
+
+    monkeypatch.setattr(routes_mod.fs_sync, "run_tick", fake_run_tick)
+    shared = {}
+
+    async def scenario(ac, ctx):
+        for _ in range(2):
+            r = (await ac.post("/fs-sync/run", json={"wait": False, "request_id": "l1"})).json()
+            assert r["status"] == "error" and "no scan was started" in r["error"]
+            routes_mod._tick_results.clear()
+
+    _drive(scenario, kv=_FakeKv(drop_puts=True), lease_shared=shared)
+    assert calls == [] and routes_mod._tick_tasks == {} and shared == {}
+
+
+def test_cancelled_job_releases_reservation_and_lease(monkeypatch):
+    gate = asyncio.Event()
+
+    async def fake_run_tick(db, lease, **kw):
+        await gate.wait()
+
+    monkeypatch.setattr(routes_mod.fs_sync, "run_tick", fake_run_tick)
+    shared = {}
+
+    async def scenario(ac, ctx):
+        await ac.post("/fs-sync/run", json={"wait": False, "request_id": "c1"})
+        await asyncio.sleep(0.02)
+        task = routes_mod._tick_tasks["c1"]
+        task.cancel()
+        await asyncio.sleep(0.02)
+
+    _drive(scenario, lease_shared=shared)
+    assert routes_mod._tick_tasks == {} and shared == {}
+
+
 def test_second_tick_in_one_worker_overlaps_even_with_a_reentrant_lease(monkeypatch):
     """lease.claim is re-entrant per worker, so run_tick needs its own guard."""
     from knowledgeable_app import fs_sync
@@ -402,7 +444,17 @@ def test_dropped_kv_write_does_not_lose_the_result(monkeypatch):
         retry = (await ac.post("/fs-sync/run", json={"wait": False, "request_id": "d1"})).json()
         assert retry["status"] == "done"
 
-    _drive(scenario, kv=_FakeKv(drop_puts=True))
+    kv = _FakeKv()
+    orig = kv.put
+    n = {"i": 0}
+
+    async def put_first_only(name, value, ttl):  # reservation lands, terminal write is dropped
+        n["i"] += 1
+        if n["i"] == 1:
+            await orig(name, value, ttl)
+
+    kv.put = put_first_only
+    _drive(scenario, kv=kv)
     assert len(calls) == 1  # never replayed
 
 
