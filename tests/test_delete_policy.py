@@ -1063,3 +1063,130 @@ def test_unmark_not_ready_skips_a_path_whose_tracked_document_is_itself_mid_dele
     assert report["cleared"] == []
     assert len(report["skipped"]) == 1
     assert "mid-deletion" in report["skipped"][0]["reason"]
+
+
+# ---------------------------------------------------------------------------
+# Card 4375bf3b — the valve latch must fail CLOSED. The KV facade returns
+# None on a Redis error AND on a lost key, so `bool(kv.get(...))` read a
+# latched valve as clear and `/fs-sync/run` auto-approved notion/ deletions.
+# ---------------------------------------------------------------------------
+
+
+def _capture_run_tick(monkeypatch):
+    captured = {}
+
+    async def fake_run_tick(db, lease, **kwargs):
+        captured.update(kwargs)
+        return {"blocked": False}
+
+    monkeypatch.setattr(routes_mod.fs_sync, "run_tick", fake_run_tick)
+    return captured
+
+
+def test_run_passes_unknown_latch_when_kv_is_degraded(route_ctx, monkeypatch):
+    tc, ctx = route_ctx
+    ctx.state.degraded = True  # facade breaker open: get() would return None
+    captured = _capture_run_tick(monkeypatch)
+    assert tc.post("/fs-sync/run").status_code == 200
+    assert captured["valve_latched"] is None
+
+
+def test_run_passes_unknown_latch_when_kv_raises(route_ctx, monkeypatch):
+    tc, ctx = route_ctx
+
+    async def boom(name):
+        raise ConnectionError("redis down")
+
+    ctx.state.kv.get = boom
+    captured = _capture_run_tick(monkeypatch)
+    assert tc.post("/fs-sync/run").status_code == 200
+    assert captured["valve_latched"] is None
+
+
+def test_run_passes_unknown_latch_when_db_read_fails(route_ctx, monkeypatch):
+    tc, ctx = route_ctx
+
+    def boom(*a, **k):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(routes_mod.pending_deletions, "_valve_latch_in_db", boom)
+    captured = _capture_run_tick(monkeypatch)
+    assert tc.post("/fs-sync/run").status_code == 200
+    assert captured["valve_latched"] is None
+
+
+def test_lost_kv_key_but_db_trip_row_is_still_latched(route_ctx, monkeypatch):
+    tc, ctx = route_ctx
+    _run(pending_deletions.record_valve_trip(ctx.db, "mass delete", bucket="main"))
+    assert _run(ctx.state.kv.get(routes_mod.FS_SYNC_VALVE_KV_NAME)) is None  # key lost
+    captured = _capture_run_tick(monkeypatch)
+    tc.post("/fs-sync/run")
+    assert captured["valve_latched"] is True
+
+
+def test_healthy_and_never_tripped_is_clear(route_ctx, monkeypatch):
+    tc, _ = route_ctx
+    captured = _capture_run_tick(monkeypatch)
+    tc.post("/fs-sync/run")
+    assert captured["valve_latched"] is False
+
+
+def test_trip_then_clear_is_clear_and_trip_after_clear_latches_again(route_ctx, monkeypatch):
+    tc, ctx = route_ctx
+    _run(pending_deletions.record_valve_trip(ctx.db, "x", bucket="main"))
+    assert tc.post("/fs-sync/valve/clear").status_code == 200
+    captured = _capture_run_tick(monkeypatch)
+    tc.post("/fs-sync/run")
+    assert captured["valve_latched"] is False
+    time.sleep(0.01)
+    _run(pending_deletions.record_valve_trip(ctx.db, "y", bucket="main"))
+    tc.post("/fs-sync/run")
+    assert captured["valve_latched"] is True
+
+
+def test_tripped_tick_persists_a_valve_trip_audit_row(route_ctx, monkeypatch):
+    tc, ctx = route_ctx
+
+    async def tripped(db, lease, **kwargs):
+        return {"valve_tripped": True, "reason": "too many"}
+
+    monkeypatch.setattr(routes_mod.fs_sync, "run_tick", tripped)
+    tc.post("/fs-sync/run")
+    assert [r["action"] for r in _audit_rows(ctx.db)] == ["valve_trip"]
+    assert _run(ctx.state.kv.get(routes_mod.FS_SYNC_VALVE_KV_NAME)) == {"reason": "too many"}
+
+
+def test_status_and_clear_report_unknown_not_false(route_ctx):
+    tc, ctx = route_ctx
+    ctx.state.degraded = True
+    status = tc.get("/fs-sync/status").json()
+    assert status["valve_tripped"] == "unknown"
+    assert status["valve_latch"] == "unknown"
+    cleared = tc.post("/fs-sync/valve/clear").json()
+    assert cleared["cleared"] is True
+    assert cleared["was_latched"] is None  # unknown, never False
+
+
+def test_status_shows_latch_recovered_from_db_when_key_lost(route_ctx):
+    tc, ctx = route_ctx
+    _run(pending_deletions.record_valve_trip(ctx.db, "x", bucket="main"))
+    status = tc.get("/fs-sync/status").json()
+    assert status["valve_latch"] is True
+    assert status["valve_tripped"]
+
+
+def test_unknown_latch_suspends_auto_approve_end_to_end(tmp_path, monkeypatch):
+    """The route's `None` reaches run_tick's own fail-closed branch."""
+    db, lease = _FakeDb(), _FakeLease()
+    deleted = []
+
+    async def fake_approve(*a, **k):
+        deleted.append(1)
+        return ("", False)
+
+    monkeypatch.setattr(fs_sync.pending_deletions, "approve_pending_deletions", fake_approve)
+    result = _run(fs_sync.run_tick(
+        db, lease, workspace_slug="aw", delete_policy="random/=auto", valve_latched=None,
+    ))
+    assert "auto_approve_suspended" in result or result.get("blocked")
+    assert deleted == []

@@ -282,6 +282,37 @@ async def record_valve_clear(db, actor: str, *, bucket: str) -> None:
     )
 
 
+async def record_valve_trip(db, reason: str | None, *, bucket: str, actor: str = "fs-sync") -> None:
+    """Durable half of the §7 valve latch. The KV entry is only a cache — Redis
+    errors and a lost key both read as a miss — so every trip is also written
+    to this audit table; `valve_latch_in_db` derives the latch from it."""
+    await run_in_threadpool(
+        _record_audit, db, action="valve_trip", actor=actor, bucket=bucket,
+        path_prefix=None, node_ids=None, expected_count=None,
+        matched_count=0, succeeded_count=0, failed_count=0, outcome="tripped",
+        detail=reason,
+    )
+
+
+def _valve_latch_in_db(db) -> bool:
+    _ensure_table(db)
+    rows = db.execute(
+        TABLE,
+        "SELECT action, MAX(ts) AS ts FROM {table} "
+        "WHERE action IN ('valve_trip', 'valve_clear') GROUP BY action",
+    )
+    latest = {r["action"]: r["ts"] for r in rows}
+    if "valve_trip" not in latest:
+        return False
+    return latest["valve_trip"] > latest.get("valve_clear", 0.0)
+
+
+async def valve_latch_in_db(db) -> bool:
+    """True iff the newest `valve_trip` audit row is newer than the newest
+    `valve_clear`. Raises on a DB failure — the caller maps that to unknown."""
+    return await run_in_threadpool(_valve_latch_in_db, db)
+
+
 # ---------------------------------------------------------------------------
 # MCP tool bodies — dispatched from `mcp/http_handler.py`.
 # ---------------------------------------------------------------------------
